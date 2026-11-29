@@ -159,7 +159,11 @@ class WaterCooler:
         h_b = co_o["h"] + f * (co_i["h"] - co_o["h"])
         p_b = co_o["p"] + f * (co_i["p"] - co_o["p"])
         self.co2_des = [self.tab.props(h_b[i], p_b[i]) for i in range(self.N)]
-        self.wat_des = [water_props(Tw_b[i], self.P_W) for i in range(self.N)]
+        Tg = np.arange(273.5, 373.1, 0.25)                    # water property table (linear interpolation, 0.25 K spacing)
+        wp = [water_props(T, self.P_W) for T in Tg]
+        self._wT = Tg
+        self._wtab = {k: np.array([w[k] for w in wp]) for k in ("rho", "mu", "k")}
+        self.wat_des = [self._water(Tw_b[i]) for i in range(self.N)]
         self.Re_w_des = s["Re_water"].to_numpy(float)
         for i in range(self.N):
             self.wat_des[i]["cp"] = CPW
@@ -179,6 +183,11 @@ class WaterCooler:
         self.P_fan_des = (self.m_air_des / self.rho_air) * self.fan_dp / self.fan_eta
         rho_w = self.wat_des[0]["rho"]
         self.P_pump_des = (self.m_w_des / rho_w) * (float(self.dp_w_des.sum()) + self.loop_dp) / self.pump_eta
+
+    def _water(self, T):
+        if self._wT[0] <= T <= self._wT[-1]:
+            return {k: float(np.interp(T, self._wT, v)) for k, v in self._wtab.items()}
+        return water_props(T, self.P_W)
 
     def _water_dp_des(self, s):
         """Design water-side friction pressure drop of every segment (Pa) from the shares table (same rules as the design script)."""
@@ -203,7 +212,7 @@ class WaterCooler:
         Qs, UAs, Re_w, dpw, cp_pk, cross = np.zeros(N), np.zeros(N), np.zeros(N), 0.0, np.zeros(N), False
         for i in range(N):
             c = self.tab.props(h, p)
-            w = water_props(Tw, self.P_W)
+            w = self._water(Tw)
             d, dw = self.co2_des[i], self.wat_des[i]
             Re_ratio_c = r_c * d["mu"] / c["mu"]
             Pr_c, Pr_c_des = c["cp"] * c["mu"] / c["k"], d["cp"] * d["mu"] / d["k"]
@@ -253,10 +262,8 @@ class WaterCooler:
                 return self._march(h_out, p_out, T_w_in, m_w, m_c)[0] - h_in
             except ValueError:
                 return 1e9
-        if F(lo) >= 0.0:
-            h_out = lo
-        else:
-            h_out = brentq(F, lo, h_in, xtol=0.02, rtol=1e-10)
+        h_out = self._secant(F, lo, h_in, getattr(self, "_h_out_last", None))
+        self._h_out_last = h_out
         h_top, m = self._march(h_out, p_out, T_w_in, m_w, m_c)
         Q = float(m["Q_i"].sum())
         dT = m["Tc"] - m["Tw"]
@@ -266,6 +273,31 @@ class WaterCooler:
                 "Re_w_max": float(m["Re_w"].max()), "n_turb": int((m["Re_w"] > 2300.0).sum()),
                 "f_pc": float(m["cp"].argmax() / self.N),
                 "Q_i": m["Q_i"], "UA_i": m["UA_i"], "Re_w": m["Re_w"], "T_co2": m["Tc"], "T_water": m["Tw"], "p": m["p"]}
+
+    @staticmethod
+    def _secant(F, lo, hi, guess):
+        """Root of the increasing function F on [lo, hi]: secant from the previous solution, brentq as the fallback."""
+        if guess is not None and lo < guess < hi:
+            try:
+                f0 = F(guess)
+                if abs(f0) < 0.05:
+                    return guess
+                x1 = min(max(guess - f0, lo), hi)
+                f1 = F(x1)
+                for _ in range(8):
+                    if abs(f1) < 0.05:
+                        return x1
+                    if f1 == f0:
+                        break
+                    x2 = min(max(x1 - f1 * (x1 - guess) / (f1 - f0), lo), hi)
+                    guess, f0, x1, f1 = x1, f1, x2, F(x2)
+                if abs(f1) < 0.05:
+                    return x1
+            except ValueError:
+                pass
+        if F(lo) >= 0.0:
+            return lo
+        return brentq(F, lo, hi, xtol=0.02, rtol=1e-10)
 
     def aux(self, m_w, m_air, dp_water):
         """Pump power (W) for the cooler plus loop pressure drop (loop part scales with the flow squared), tower fan power (W)."""

@@ -39,6 +39,8 @@ import water_cooler as wc
 from cooling_tower import CoolingTower
 
 K = 273.15
+KEY = {"bypass": "bypass", "r_cool": "r_cool", "N_mc": "N_mc"}            # control name -> key of the operating-point dictionary
+CTRL_SCALE = {"bypass": 0.1, "r_cool": 1.0, "N_mc": 1.0}
 
 
 class OffDesignCycle:
@@ -57,10 +59,11 @@ class OffDesignCycle:
         # gas heater
         tr = ht.GasTransport(dp.EAF["X"])
         sh = ht.load_shares(dp.TABLES / "heater_resistance_shares.csv")
-        self.heater = ht.SegmentedHeater(hs, st[6], st[7]["p"], m0, self.m_gas_des, sh, dp.GAS, transport=tr)
+        self.heater = None      # built below, after the CO2 property table of the recuperators
         # recuperators
         ref_r = pd.read_csv(SCRIPTS / "LTR & HTR" / "recuperator_reference_data.csv").set_index("parameter")["value"].astype(float)
         tab = rcp.CO2Table(dp.TABLES / "co2_recuperator_table.npz")
+        self.heater = ht.SegmentedHeater(hs, st[6], st[7]["p"], m0, self.m_gas_des, sh, dp.GAS, transport=tr, table=tab)
         D = dp.recuperator_design(res, hs, x)
         self.recup = {}
         for name, (ho, co) in (("HTR", (9, 6)), ("LTR", (10, 3))):
@@ -88,14 +91,17 @@ class OffDesignCycle:
 
     # ------------------------------------------------------------------ residuals
     def _eval(self, u, c):
-        m, x, p8, p9, h8, h9, h10 = u
+        m, x, p8, p9, h8, h9, h10 = u[:7]
+        c = dict(c)
+        for k, name in enumerate(c.get("active", ()), start=7):          # active controls are extra unknowns
+            c[KEY[name]] = u[k]
         if not (0.02 < x < 0.9) or m <= 1.0:
             raise ValueError("unknown out of range")
         mc_f, rc_f = (1.0 - x) * m, x * m
         self.n_eval += 1
         # cooler: state 10 -> state 1
         _t = time.perf_counter()
-        cool = self.cooler.solve_coupled(c["T_wb"], c["r_cool"] * self.cooler.m_w_des, c["r_cool"] * self.cooler.m_air_des,
+        cool = self.cooler.solve_coupled(c["T_wb"], (1.0 if c["fan_only"] else c["r_cool"]) * self.cooler.m_w_des, c["r_cool"] * self.cooler.m_air_des,
                                          h10, c["p1"], mc_f, tol=1e-4, max_iter=25, T_w_out0=self._tw_out)
         self._tw_out = cool["T_w_out"]
         self._t("cooler + tower", _t)
@@ -140,40 +146,104 @@ class OffDesignCycle:
                         (htr["hot_out"]["p"] - p9) / 1e3,
                         (st10["h"] - h10) / 1e4,
                         (st10["p"] - cool["p_in"]) / 1e3])
-        info = {"m": m, "x": x, "cool": cool, "mcp": mcp, "rcp": rcp_, "ltr": ltr, "htr": htr, "hr": hr, "tb": tb,
+        extra = []
+        for name in c.get("active", ()):                                  # one extra equation per active control
+            if name == "bypass":
+                extra.append((hr["T7"] - c["hold_T7"]) / 10.0)
+            elif name == "r_cool":
+                extra.append((cool["T1"] - c["hold_T1"]) / 10.0)
+            elif name == "N_mc":
+                extra.append((st2["p"] - c["hold_p2"]) / 1e5)
+        res = np.concatenate([res, extra])
+        info = {"m": m, "x": x, "bypass": c["bypass"], "r_cool": c["r_cool"], "N_mc": c["N_mc"], "cool": cool, "mcp": mcp, "rcp": rcp_, "ltr": ltr, "htr": htr, "hr": hr, "tb": tb,
                 "st": {1: st1, 2: st2, 3: st3, 4: st4, 5: {"h": h5, "p": p5}, 6: st6, 7: st7, 8: {"h": h8, "p": p8},
                        9: {"h": h9, "p": p9}, 10: st10}, "residual": res}
         return res, info
 
     def solve(self, T_gas=None, m_gas=None, T_wb=None, N_mc=1.0, N_rc=1.0, r_cool=1.0, bypass=0.0, p1=None,
-              guess=None, tol=1e-8, verbose=False):
-        """Operating point. Speeds N_mc, N_rc are ratios of the design speed. Returns a dictionary of results (converged flag,
-        residuals, states, flows, powers, heat input, stack temperature, component flags)."""
+              hold_T7=None, hold_T1=None, hold_p2=None, r_bounds=(0.3, 1.3), bypass_bounds=(0.0, 0.9), N_bounds=(0.6, 1.0),
+              guess=None, tol=1e-8, maxfev=120, cool_mode="both", verbose=False):
+        """Operating point. cool_mode 'both': r_cool scales water and tower air together; 'fan': r_cool scales the tower air flow (fan speed) only, water at design flow. Speeds N_mc, N_rc are ratios of the design speed.
+        Controls (all optional, solved together with the cycle as extra unknowns, each within its bounds):
+          hold_T7 (K)  : gas bypass, used only if T7 would otherwise exceed this value;
+          hold_T1 (K)  : cooler flow factor (water and tower air at constant L/G);
+          hold_p2 (Pa) : main compressor speed, used only if p2 would otherwise exceed this value.
+        A control that reaches a bound is fixed at the bound (one at a time) and its target is then left to float.
+        Returns a dictionary of results (converged flag, residuals, states, flows, powers, heat input, stack temperature, flags)."""
         c = {"T_gas": self.T_gas_des if T_gas is None else T_gas, "m_gas": self.m_gas_des if m_gas is None else m_gas,
              "T_wb": self.T_wb_des if T_wb is None else T_wb, "N_mc": N_mc, "N_rc": N_rc, "r_cool": r_cool,
-             "bypass": bypass, "p1": self.p1_des if p1 is None else p1}
-        u0 = self.u0
-        z0 = (self.last_u if guess is None else np.asarray(guess, float)) / u0
+             "bypass": bypass, "p1": self.p1_des if p1 is None else p1, "hold_T7": hold_T7, "hold_T1": hold_T1, "hold_p2": hold_p2, "fan_only": cool_mode == "fan"}
+        bounds = {"bypass": bypass_bounds, "r_cool": r_bounds, "N_mc": N_bounds}
+        g = (self.last_u if guess is None else np.asarray(guess, float))[:7]
         t0 = time.time()
         self.n_eval = 0
+        sol = self._run(c, g, (), tol, verbose, maxfev)
+        active, fixed = [], []
+        if hold_T1 is not None and sol["converged"]:
+            if sol["T1"] > hold_T1 + 0.01:                      # T1 too high: is the largest cooler flow enough?
+                probe = self._run(dict(c, r_cool=r_bounds[1]), sol["u"][:7], (), tol, verbose, maxfev)
+                if probe["converged"] and probe["T1"] > hold_T1:
+                    c["r_cool"], sol = r_bounds[1], probe       # no: fix the flow at its limit, T1 floats
+                    fixed.append("r_cool")
+                else:
+                    active.append("r_cool")
+            else:
+                active.append("r_cool")
+        if hold_p2 is not None and sol["p2"] > hold_p2 + 1e3:
+            active.append("N_mc")
+        if hold_T7 is not None and sol["T7"] > hold_T7 + 0.05:
+            active.append("bypass")
+        while active and sol["converged"]:
+            sol = self._run(c, sol["u"][:7], tuple(active), tol, verbose, maxfev)
+            if not sol["converged"]:
+                break
+            viol = None
+            for name in active:
+                v, (lo, hi) = sol["controls"][name], bounds[name]
+                if v < lo - 1e-9 or v > hi + 1e-9:
+                    viol = (name, min(max(v, lo), hi))
+                    break
+            if viol is None:
+                break
+            c[KEY[viol[0]]] = viol[1]
+            active.remove(viol[0])
+            fixed.append(viol[0])
+            if not active:
+                sol = self._run(c, sol["u"][:7], (), tol, verbose, maxfev)
+        sol["at_bound"] = fixed
+        sol["n_eval_total"], sol["time_total"] = self.n_eval, time.time() - t0
+        if sol["converged"]:
+            self.last_u = sol["u"][:7]
+        return sol
+
+    def _run(self, c, g, active, tol, verbose, maxfev=120):
+        """Solve the cycle with the given active controls as extra unknowns (start values: current values of the controls)."""
+        c = dict(c, active=tuple(active))
+        scales = np.concatenate([self.u0, [CTRL_SCALE[a] for a in active]])
+        start = np.concatenate([np.asarray(g, float)[:7], [max(c[KEY[a]], 0.02) if a == "bypass" else c[KEY[a]] for a in active]])
+        z0 = start / scales
+        n = len(z0)
 
         def f(z):
             try:
-                r, _ = self._eval(z * u0, c)
+                r, _ = self._eval(z * scales, c)
             except (ValueError, RuntimeError, ZeroDivisionError, OverflowError):
-                return np.full(7, 1e3)
+                return np.full(n, 1e3)
             if verbose:
                 print(f"    eval {self.n_eval:3d}: max |residual| {np.abs(r).max():.2e}")
             return r
-        sol = root(f, z0, method="hybr", tol=tol, options={"eps": 1e-5})
-        u = sol.x * u0
+        eps = 1e-3 if active else 1e-4                          # forward-difference step: larger than the noise of the inner solvers
+        sol = root(f, z0, method="hybr", tol=tol, options={"eps": eps, "maxfev": maxfev})
+        r_last = np.abs(f(sol.x)).max()
+        if 5e-4 < r_last < 5e-2:                                # close but not converged: one restart from the last point
+            sol = root(f, sol.x, method="hybr", tol=tol, options={"eps": eps, "maxfev": maxfev})
+        u = sol.x * scales
         r, info = self._eval(u, c)
         info["converged"] = bool(np.abs(r).max() < 5e-4)
         info["max_residual"] = float(np.abs(r).max())
-        info["u"], info["n_eval"], info["time"] = u, self.n_eval, time.time() - t0
+        info["u"], info["n_eval"] = u, self.n_eval
+        info["controls"] = {a: float(u[7 + k]) for k, a in enumerate(active)}
         info["timers"] = dict(self.timers)
-        if info["converged"]:
-            self.last_u = u
         self._summarise(info, c)
         return info
 

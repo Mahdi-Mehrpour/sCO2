@@ -132,7 +132,7 @@ def load_shares(path):
 
 
 class SegmentedHeater:
-    def __init__(self, hs, co2_in, p_out, m_co2, m_gas, shares, gas, transport=None, n_g=0.65, n_c=0.8):
+    def __init__(self, hs, co2_in, p_out, m_co2, m_gas, shares, gas, transport=None, n_g=0.65, n_c=0.8, table=None):
         """Fix the hardware from the design point.
         hs: heater coupling of the design (T_gas, T_co2, f, Q); co2_in: CO2 inlet state (h, p); p_out: design CO2 outlet
         pressure (Pa); m_co2, m_gas: design flows (kg/s); shares: dict from load_shares(); gas: gas table (h, T_of_h);
@@ -142,6 +142,7 @@ class SegmentedHeater:
         defined with the same log-mean difference, so the design point is reproduced exactly; its sum differs by about 0.2 %
         from the cycle's arithmetic-mean UA (attribute UA_cycle_total)."""
         self.gas, self.tr, self.n_g, self.n_c = gas, transport, n_g, n_c
+        self.tab = table                                                 # optional spline table of CO2 T and rho (faster than CoolProp)
         self.m_co2_des, self.m_gas_des = m_co2, m_gas
         f = np.asarray(hs["f"], float)
         self.N = len(f) - 1
@@ -172,7 +173,7 @@ class SegmentedHeater:
         out["Tg"][0], out["Tc"][0], out["p"][0] = Tg, Tc, p
         Qs, UAs, Tw, cross = np.zeros(N), np.zeros(N), np.zeros(N), False
         for i in range(N):
-            rho = PropsSI("D", "H", h_c, "P", p, FLUID)
+            rho = self.tab.rho(h_c, p) if self.tab is not None else PropsSI("D", "H", h_c, "P", p, FLUID)
             Fg = 1.0 if self.tr is None else self.G_des[i] / self.tr.G(Tg)
             rc_term = self.fc[i] * r_c ** (-self.n_c)
             s = self.fg[i] * r_g ** (-self.n_g) * Fg + rc_term + self.fw[i] + self.ff[i]
@@ -181,7 +182,7 @@ class SegmentedHeater:
             dT0 = Tg - Tc
 
             def hot(Q):
-                return float(gas.T_of_h(hg + Q / m_g)), PropsSI("T", "H", h_c + Q / m_c, "P", p2, FLUID)
+                return float(gas.T_of_h(hg + Q / m_g)), (self.tab.T(h_c + Q / m_c, p2) if self.tab is not None else PropsSI("T", "H", h_c + Q / m_c, "P", p2, FLUID))
 
             def g(Q):
                 """Segment equation Q = UA * LMTD(Q) (exact for counterflow with constant cp inside the segment)."""
@@ -208,6 +209,31 @@ class SegmentedHeater:
             out["Tg"][i + 1], out["Tc"][i + 1], out["p"][i + 1] = Tg, Tc, p
         return Tg, {"Q_i": Qs, "UA_i": UAs, "T_wall": Tw, "cross": cross, **out}
 
+    @staticmethod
+    def _search(f, lo, hi, guess):
+        """Root of the increasing function f on [lo, hi]: secant from the previous solution (K), brentq as the fallback."""
+        if guess is not None and lo < guess < hi:
+            try:
+                f0 = f(guess)
+                if abs(f0) < 1e-4:
+                    return guess
+                x1 = min(max(guess - f0, lo), hi)
+                f1 = f(x1)
+                for _ in range(8):
+                    if abs(f1) < 1e-4:
+                        return x1
+                    if f1 == f0 or abs(f1) >= 1e5:
+                        break
+                    x2 = min(max(x1 - f1 * (x1 - guess) / (f1 - f0), lo), hi)
+                    guess, f0, x1, f1 = x1, f1, x2, f(x2)
+                if abs(f1) < 1e-4:
+                    return x1
+            except ValueError:
+                pass
+        if f(lo) >= 0.0:                                        # gas leaves at the CO2 inlet temperature: thermodynamic limit
+            return lo
+        return brentq(f, lo, hi, xtol=1e-9, rtol=1e-13)
+
     def solve(self, T_gas_in, m_gas, co2_in, m_co2, bypass=0.0):
         """Rating mode: duty, CO2 outlet temperature (T7), gas outlet and stack temperatures, pressure drop and wall
         temperature for the gas inlet temperature T_gas_in (K), gas flow m_gas (kg/s), CO2 inlet state (T, h, p) and flow.
@@ -221,10 +247,8 @@ class SegmentedHeater:
                 return self._march(Tgo, m_g, co2_in, m_co2)[0] - T_gas_in
             except ValueError:                                  # CO2 state out of the property range: the guess is far too high
                 return 1e6
-        if f(lo) >= 0.0:                                        # gas leaves at the CO2 inlet temperature: thermodynamic limit
-            Tg_out = lo
-        else:
-            Tg_out = brentq(f, lo, hi, xtol=1e-9, rtol=1e-13)
+        Tg_out = self._search(f, lo, hi, getattr(self, "_Tg_out_last", None))
+        self._Tg_out_last = Tg_out
         _, m = self._march(Tg_out, m_g, co2_in, m_co2)
         Q = float(m["Q_i"].sum())
         h_stack = (1.0 - bypass) * float(gas.h(Tg_out)) + bypass * float(gas.h(T_gas_in))

@@ -105,6 +105,11 @@ class CO2Table:
             return PropsSI("T", "H", h, "P", p, FLUID)
         return float(self.sp["T"].ev(h, p))
 
+    def rho(self, h, p):
+        if not self.inside(h, p):
+            return PropsSI("D", "H", h, "P", p, FLUID)
+        return float(self.sp["D"].ev(h, p))
+
     def props(self, h, p):
         g = lambda q: PropsSI(q, "H", h, "P", p, FLUID)
         if not self.inside(h, p):
@@ -240,29 +245,54 @@ class SegmentedRecuperator:
             p_c[i + 1] = p_c[i] - dc[i]
         return p_h, p_c
 
-    def solve(self, hot_in, cold_in, m_hot, m_cold, passes=3):
+    def _find_h_ho(self, F, lo, hi, guess):
+        """Root of F(h_hot_out) = 0: secant from the previous solution (about 4 marches), full brentq bracket as a fallback."""
+        if guess is not None and lo < guess < hi:
+            try:
+                f0 = F(guess)
+                if abs(f0) < 0.05:
+                    return guess
+                x1 = min(max(guess - f0, lo), hi)
+                f1 = F(x1)
+                for _ in range(8):
+                    if abs(f1) < 0.05:
+                        return x1
+                    if f1 == f0:
+                        break
+                    x2 = x1 - f1 * (x1 - guess) / (f1 - f0)
+                    x2 = min(max(x2, lo), hi)
+                    guess, f0, x1, f1 = x1, f1, x2, F(x2)
+                if abs(f1) < 0.05:
+                    return x1
+            except ValueError:
+                pass
+        return lo if F(lo) >= 0.0 else brentq(F, lo, hi, xtol=0.05, rtol=1e-10)
+
+    def solve(self, hot_in, cold_in, m_hot, m_cold, passes=4, p_tol=30.0):
         """Rating mode. hot_in, cold_in: dicts with h, p (T optional); flows in kg/s. Returns duty q, effectiveness, outlet states,
-        minimum dT, total UA, Reynolds and Prandtl ranges and the number of segments outside the correlation range."""
+        minimum dT, total UA, Reynolds and Prandtl ranges and the number of segments outside the correlation range.
+        The pressure profiles are iterated (pass by pass) until the outlet pressures change by less than p_tol (Pa); the hot-outlet
+        enthalpy is found by a secant search started from the previous solution."""
         cold_in = dict(cold_in)
         cold_in["T"] = self.tab.T(cold_in["h"], cold_in["p"])
         p_h, p_c = self._dp_profiles(m_hot, m_cold, hot_in["p"], cold_in["p"])
+        h_ho = getattr(self, "_h_ho_last", None)
         for _ in range(passes):
             lo = PropsSI("H", "T", cold_in["T"] + 1e-6, "P", p_h[0], FLUID)
 
-            def F(h_ho):
+            def F(h):
                 try:
-                    return self._march(h_ho, m_hot, m_cold, hot_in["h"], cold_in, p_h, p_c)[0] - hot_in["h"]
+                    return self._march(h, m_hot, m_cold, hot_in["h"], cold_in, p_h, p_c)[0] - hot_in["h"]
                 except ValueError:
                     return 1e9
-            h_ho = lo if F(lo) >= 0.0 else brentq(F, lo, hot_in["h"], xtol=0.05, rtol=1e-10)
+            h_ho = self._find_h_ho(F, lo, hot_in["h"], h_ho)
             _, m = self._march(h_ho, m_hot, m_cold, hot_in["h"], cold_in, p_h, p_c)
             p_h_new, p_c_new = self._dp_profiles(m_hot, m_cold, hot_in["p"], cold_in["p"], m)
             change = max(abs(p_h_new[0] - p_h[0]), abs(p_c_new[-1] - p_c[-1]))
             p_h, p_c = p_h_new, p_c_new
-            if change < 200.0:
+            if change < p_tol:
                 break
-        h_ho = lo if F(lo) >= 0.0 else brentq(F, lo, hot_in["h"], xtol=0.05, rtol=1e-10)
-        _, m = self._march(h_ho, m_hot, m_cold, hot_in["h"], cold_in, p_h, p_c)
+        self._h_ho_last = h_ho
         q = float(m["Q_i"].sum())
         qm = q_max({"h": hot_in["h"], "p": p_h[-1], "T": self.tab.T(hot_in["h"], p_h[-1])}, cold_in, m_hot, m_cold)
         dT = m["Th"] - m["Tc"]
