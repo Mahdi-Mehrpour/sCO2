@@ -7,9 +7,13 @@ C  Gas inlet temperature, flows kept: T7 without and with the bypass damper that
    and the tube-wall temperature at the hot end.
 D  CO2 flow x factor at the design gas: T7, CO2 pressure drop, segmented against the lumped fixed-UA model.
 E  Property correction of the gas-side coefficient (k Pr^(1/3) mu^-0.681): its effect on T7 at low gas flow and at hot and cold gas.
-Output: tables/heater_checks.csv, figures/heater_checks.png.
+F  Dynamic model (thermal inertia of tubes, fins and CO2 hold-up): design reproduction, its steady state against the steady
+   model off-design, segment time constants, and the response of T7 to steps in gas temperature and gas flow.
+Temperature crosses in the steady model are reported as warnings.
+Output: tables/heater_checks.csv, tables/heater_dynamic_steps.csv, figures/heater_checks.png, figures/heater_dynamic.png.
 Run from the repository folder:  python "Simple Recompression - Off-Design/scripts/Gas Heater/check_heater.py" """
 import sys
+import warnings
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -27,6 +31,7 @@ plt.rcParams.update({"font.family": "serif", "font.serif": ["Times New Roman", "
                      "mathtext.fontset": "stix", "axes.unicode_minus": False})
 BLUE, ORANGE, AQUA, GREY, DARK = "#2a78d6", "#eb6834", "#1baf7a", "#888888", "#0f3f7d"
 K = dp.K
+warnings.simplefilter("always", RuntimeWarning)                       # show every temperature-cross warning
 RSHARE_GAS_OLD = 0.9                                                  # earlier placeholder of the lumped model
 T7_DES = dp.T7
 
@@ -110,6 +115,53 @@ for Tc_, f in ((585, 1.0), (685, 0.6), (885, 1.0), (885, 0.6)):
           f"UA ratio {a['UA_total'] / b['UA_total']:.3f}")
     rows.append({"case": "E property correction", "T gas (C)": Tc_, "factor": f, "T7 with (C)": a["T7"] - K, "T7 without (C)": b["T7"] - K})
 
+print("\nF. Dynamic model (thermal inertia)")
+dyn = ht.DynamicHeater(seg, sh_clean)
+o = dyn.evaluate(dyn.Tm_design, T_in, m_g, st6, m_c)
+tau = dyn.time_constants()
+print(f"  heat capacity {dyn.C.sum() / 1e6:.1f} MJ/K (metal and CO2 hold-up), calibration factor k {dyn.k.min():.3f}-{dyn.k.max():.3f}, "
+      f"segment time constants {tau.min():.1f}-{tau.max():.1f} s")
+print(f"  design: T7 {o['T7'] - K:.3f} C ({H['T7'] - K:.3f}), stack {o['T_stack'] - K:.3f} C, Q gas/CO2 {o['Q_gas'] / 1e6:.4f}/"
+      f"{o['Q_co2'] / 1e6:.4f} MW, max |dTm/dt| {abs(o['dTm_dt']).max():.2e} K/s")
+rows.append({"case": "F dynamic design", "T7 (C)": o["T7"] - K, "Q (MW)": o["Q_co2"] / 1e6, "T stack (C)": o["T_stack"] - K})
+for Tc_, f in ((585, 1.0), (685, 0.6), (685, 1.2), (885, 1.0)):
+    a = seg.solve(Tc_ + K, m_g * f, st6, m_c, warm_start=False)
+    b = dyn.steady(Tc_ + K, m_g * f, st6, m_c)
+    print(f"  steady state, gas {Tc_} C x{f:.1f}: steady model T7 {a['T7'] - K:.2f} C, dynamic model {b['T7'] - K:.2f} C "
+          f"(difference {b['T7'] - a['T7']:+.2f} K), Q {a['Q'] / 1e6:.3f} / {b['Q_co2'] / 1e6:.3f} MW")
+    rows.append({"case": "F dynamic steady", "T gas (C)": Tc_, "factor": f, "T7 steady model (C)": a["T7"] - K,
+                 "T7 dynamic model (C)": b["T7"] - K})
+t = np.arange(0.0, 900.1, 10.0)
+steps = {"gas +200 K": lambda tt: {"T_gas_in": T_in + (200.0 if tt >= 60 else 0.0), "m_gas": m_g, "co2_in": st6, "m_co2": m_c},
+         "gas -150 K": lambda tt: {"T_gas_in": T_in - (150.0 if tt >= 60 else 0.0), "m_gas": m_g, "co2_in": st6, "m_co2": m_c},
+         "gas flow x0.5": lambda tt: {"T_gas_in": T_in, "m_gas": m_g * (0.5 if tt >= 60 else 1.0), "co2_in": st6, "m_co2": m_c}}
+F = {}
+for name, u in steps.items():
+    df = dyn.simulate(t, u)
+    u1 = u(t[-1])
+    T7_end = dyn.steady(u1["T_gas_in"], u1["m_gas"], st6, m_c)["T7"]
+    dT = T7_end - o["T7"]
+    after = df[df["t (s)"] >= 60]
+    t63 = after.loc[(after["T7 (K)"] - o["T7"]) / dT >= 0.632, "t (s)"]
+    t95 = after.loc[(after["T7 (K)"] - o["T7"]) / dT >= 0.95, "t (s)"]
+    t63 = (t63.iloc[0] - 60) if len(t63) else np.nan
+    t95 = (t95.iloc[0] - 60) if len(t95) else np.nan
+    print(f"  step {name}: T7 {o['T7'] - K:.1f} -> {T7_end - K:.1f} C; 63 % after {t63:.0f} s, 95 % after {t95:.0f} s; "
+          f"hottest metal {df['Tm_max (K)'].max() - K:.1f} C")
+    rows.append({"case": "F dynamic step", "step": name, "T7 end (C)": T7_end - K, "t63 (s)": t63, "t95 (s)": t95})
+    F[name] = df.assign(step=name, T7_quasi_steady=np.where(df["t (s)"] >= 60, T7_end, o["T7"]))
+dF = pd.concat(F.values())
+dF.to_csv(dp.TABLES / "heater_dynamic_steps.csv", index=False)
+fig2, ax2 = plt.subplots(1, 3, figsize=(16, 4.8))
+for a_, (name, df) in zip(ax2, F.items()):
+    a_.plot(df["t (s)"], df["T7 (K)"] - K, "-", color=BLUE, label="dynamic (thermal inertia)")
+    a_.plot(df["t (s)"], df["T7_quasi_steady"] - K, "--", color=GREY, label="quasi-steady")
+    a_.plot(df["t (s)"], df["Tm_max (K)"] - K, "-", color=ORANGE, label="hottest segment metal")
+    a_.set_xlabel("time (s)"); a_.set_ylabel("temperature (°C)"); a_.set_title(f"Step at 60 s: {name}")
+    a_.grid(alpha=0.3); a_.legend(frameon=False, fontsize=9)
+fig2.tight_layout()
+fig2.savefig(dp.FIGURES / "heater_dynamic.png", dpi=200)
+
 pd.DataFrame(rows).to_csv(dp.TABLES / "heater_checks.csv", index=False)
 
 fig, ax = plt.subplots(2, 4, figsize=(22, 9.5))
@@ -154,4 +206,5 @@ a_.axhline(seg.UA_total_des / 1e6, color=GREY, lw=0.8, ls="--")
 a_.set_xlabel("gas flow / design"); a_.set_ylabel("heater UA (MW/K)"); a_.set_title("(h) UA follows the gas flow (dashed: design)"); a_.grid(alpha=0.3)
 fig.tight_layout()
 fig.savefig(dp.FIGURES / "heater_checks.png", dpi=200)
-print(f"\nSaved: {dp.TABLES / 'heater_checks.csv'} and {dp.FIGURES / 'heater_checks.png'}")
+print(f"\nSaved: {dp.TABLES / 'heater_checks.csv'}, {dp.TABLES / 'heater_dynamic_steps.csv'}, {dp.FIGURES / 'heater_checks.png'} "
+      f"and {dp.FIGURES / 'heater_dynamic.png'}")

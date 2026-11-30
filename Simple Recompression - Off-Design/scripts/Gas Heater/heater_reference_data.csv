@@ -12,3 +12,5 @@ Vmax_design,12.0,m/s,gas velocity in the minimum free area at the mean gas tempe
 G_c_target,1000.0,kg/m2.s,CO2 mass flux per tube (sets the number of tubes in parallel),assumption (reference design)
 L_tube,6.0,m,straight tube length across the duct,assumption (reference design)
 eps_rough,1.5e-6,m,tube roughness (drawn tube),assumption (reference design)
+rho_metal,7950.0,kg/m3,density of tube and fin metal (austenitic stainless),assumption (reference design)
+cp_metal,550.0,J/kg.K,specific heat of tube and fin metal at about 500 C (austenitic stainless),assumption (reference design)

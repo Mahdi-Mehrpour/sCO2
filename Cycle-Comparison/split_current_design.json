@@ -1,0 +1,30 @@
+{
+  "z": [
+    0.3949088308355959,
+    354.2579069831952,
+    3.2467532467532414
+  ],
+  "names": [
+    "y",
+    "T_b",
+    "pr"
+  ],
+  "metrics": {
+    "kind": "split",
+    "x": 0.0,
+    "y": 0.3949088308355959,
+    "T_b (C)": 354.2579069831952,
+    "pr": 3.2467532467532414,
+    "p_max (MPa)": 24.999999999999957,
+    "Net power, shaft (MW)": 9.300101720439418,
+    "System exergy efficiency (%)": 53.368417772825715,
+    "Cycle thermal efficiency (%)": 31.184037333026755,
+    "Heat taken from the gas (MW)": 29.823276637081747,
+    "Share of the available heat (%)": 99.98037110756924,
+    "Gas stack temperature (C)": 150.11251690511915,
+    "CO2 mass flow (kg/s)": 81.76918678449228,
+    "HTR min dT (K)": 10.000044721640279,
+    "LTR min dT (K)": 33.120568956568604,
+    "Limiting constraint": "main heater pinch"
+  }
+}

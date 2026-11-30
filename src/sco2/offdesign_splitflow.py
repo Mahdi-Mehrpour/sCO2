@@ -204,7 +204,7 @@ def design_hardware(P, gas, n_seg=20):
         "dp_heater": D["dp_heater"], "dp_htr_cold": D["dp_htr_cold"],
         "dp_ltr_cold": D["dp_ltr_cold"],
         "eta_mc": D["eta_mc"], "eta_t": D["eta_t"],
-        "T7_max": D["T7"], "p_max": st[2]["p"],
+        "T7_max": st[7]["T"], "p_max": st[2]["p"],
         "T_stack_min": EAF["T_stack_min"],
         "h5_des": st[5]["h"], "T7_des": st[7]["T"],
         "net_el_des": P["net_el"],

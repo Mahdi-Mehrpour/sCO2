@@ -8,10 +8,20 @@ The turbine inlet temperature T7 (the CO2 outlet) is a result, not a specificati
 
 Two models live here:
   solve(...)           lumped: one UA for the whole heater (kept for comparison and for design_point).
-  SegmentedHeater      the off-design model: the 20 design segments are fixed blocks of fixed area; the UA of every segment
-                       follows the gas and CO2 flows through the thermal-resistance shares of the design
-                       (heater_resistance_shares.py); the CO2 pressure drop follows flow and density; a gas bypass damper
-                       is a control variable; the tube-wall temperature is a monitored result."""
+  SegmentedHeater      the steady off-design model: the 20 design segments are fixed blocks of fixed area; the UA of every
+                       segment follows the gas and CO2 flows through the thermal-resistance shares of the design
+                       (heater_resistance_shares.py); the CO2 pressure drop follows flow, density and friction factor; a gas
+                       bypass damper is a control variable; the tube-wall temperature is a monitored result.
+  DynamicHeater        the same hardware with thermal inertia: one lumped metal temperature per segment (tubes, fins and the
+                       CO2 held in the tubes), gas and CO2 quasi-steady. Calibrated so that its steady state reproduces the
+                       design point exactly. For transients (EAF cycle); the steady model stays the tool for the cycle sweeps.
+
+Property sources: the gas temperatures and enthalpies come from the cycle model's gas table (gas.h, gas.T_of_h; Cantera).
+The gas-side property correction uses a second source, an ideal-gas mixture of CoolProp fluids (GasTransport). Only its
+ratio to the design value enters (k Pr^(1/3) mu^-0.681), so the small difference between the two sources in cp does not
+affect the duty; it is noted here so that it is not mistaken for an error."""
+import warnings
+
 import numpy as np
 import pandas as pd
 from CoolProp.CoolProp import PropsSI
@@ -125,10 +135,19 @@ class GasTransport:
         return float(np.interp(T, self._T, self._G))
 
 
+OPTIONAL_COLUMNS = {"L_tube (m)": "L", "M_metal (kg)": "M_metal", "V_co2 (m3)": "V_co2", "rho_c (kg/m3)": "rho_c",
+                    "cp_c (J/kgK)": "cp_c", "f_darcy_c": "f_darcy", "b_friction": "b_fric", "cp_metal (J/kgK)": "cp_metal"}
+
+
 def load_shares(path):
-    """Resistance shares per segment from heater_resistance_shares.py: dict of arrays f_g, f_c, f_w (wall), f_foul."""
+    """Resistance shares per segment from heater_resistance_shares.py: dict of arrays f_g, f_c, f_w (wall), f_foul, plus,
+    if the file has them, tube length, metal mass, CO2 volume, density, cp, friction factor and its Re-slope per segment."""
     d = pd.read_csv(path)
-    return {k: d[k].to_numpy(float) for k in ("f_g", "f_c", "f_w", "f_foul")}
+    out = {k: d[k].to_numpy(float) for k in ("f_g", "f_c", "f_w", "f_foul")}
+    for col, key in OPTIONAL_COLUMNS.items():
+        if col in d:
+            out[key] = d[col].to_numpy(float)
+    return out
 
 
 class SegmentedHeater:
@@ -155,8 +174,18 @@ class SegmentedHeater:
         self.Tg_cold_des = T_g[:-1]
         h_b = co2_in["h"] + f * hs["Q"] / m_co2
         p_b = co2_in["p"] + f * (p_out - co2_in["p"])
+        # design CO2 pressure drop split between segments as dp_i ~ f_i L_i / rho_i (same mass flux in every segment); without
+        # these columns in the shares file the split falls back to 1/rho_i. The design pressure profile then follows from the
+        # split, and the design densities are taken on that profile, so that the march reproduces the design pressures exactly.
+        dp_tot = co2_in["p"] - p_out
+        rho = np.array([PropsSI("D", "H", h, "P", p, FLUID) for h, p in zip(h_b[:-1], p_b[:-1])])   # first pass: linear profile
+        w = shares["f_darcy"] * shares["L"] / rho if all(k in shares for k in ("L", "f_darcy")) else 1.0 / rho
+        self.dp_des = dp_tot * w / w.sum()
+        p_b = co2_in["p"] - np.concatenate(([0.0], np.cumsum(self.dp_des)))
         self.rho_des = np.array([PropsSI("D", "H", h, "P", p, FLUID) for h, p in zip(h_b[:-1], p_b[:-1])])
-        self.dp_des = np.full(self.N, (co2_in["p"] - p_out) / self.N)
+        # off-design: dp_i = dp_i,des (rho_des/rho) r_c^(2 - b_i), b_i the local slope of the friction factor (f ~ Re^-b)
+        self.b_fric = shares.get("b_fric", np.zeros(self.N))
+        self.h_b_des, self.p_b_des, self.Tg_b_des, self.Tc_b_des = h_b, p_b, T_g, T_c        # design boundary states
         self.fg, self.fc = shares["f_g"], shares["f_c"]
         self.fw, self.ff = shares["f_w"], shares["f_foul"]
         self.G_des = None if transport is None else np.array([transport.G(T) for T in self.Tg_cold_des])
@@ -178,7 +207,7 @@ class SegmentedHeater:
             rc_term = self.fc[i] * r_c ** (-self.n_c)
             s = self.fg[i] * r_g ** (-self.n_g) * Fg + rc_term + self.fw[i] + self.ff[i]
             UA = self.UA_des[i] / s
-            p2 = p - self.dp_des[i] * (self.rho_des[i] / rho) * r_c ** 2
+            p2 = p - self.dp_des[i] * (self.rho_des[i] / rho) * r_c ** (2.0 - self.b_fric[i])
             dT0 = Tg - Tc
 
             def hot(Q):
@@ -234,10 +263,17 @@ class SegmentedHeater:
             return lo
         return brentq(f, lo, hi, xtol=1e-9, rtol=1e-13)
 
-    def solve(self, T_gas_in, m_gas, co2_in, m_co2, bypass=0.0):
+    def reset(self):
+        """Forget the warm start, so that the next solve does not depend on earlier calls."""
+        self._Tg_out_last = None
+
+    def solve(self, T_gas_in, m_gas, co2_in, m_co2, bypass=0.0, guess=None, warm_start=True):
         """Rating mode: duty, CO2 outlet temperature (T7), gas outlet and stack temperatures, pressure drop and wall
         temperature for the gas inlet temperature T_gas_in (K), gas flow m_gas (kg/s), CO2 inlet state (T, h, p) and flow.
-        bypass: fraction of the gas flow that bypasses the heater and rejoins downstream (control variable)."""
+        bypass: fraction of the gas flow that bypasses the heater and rejoins downstream (control variable).
+        guess: starting value of the gas outlet temperature (K). If None and warm_start is True, the previous solution is
+        used (faster in sweeps); warm_start=False or reset() gives a call that does not depend on call order. The result
+        is the same either way within the solver tolerance (1e-4 K)."""
         gas = self.gas
         m_g = (1.0 - bypass) * m_gas
         lo, hi = co2_in["T"] + 1e-7, T_gas_in
@@ -247,12 +283,17 @@ class SegmentedHeater:
                 return self._march(Tgo, m_g, co2_in, m_co2)[0] - T_gas_in
             except ValueError:                                  # CO2 state out of the property range: the guess is far too high
                 return 1e6
-        Tg_out = self._search(f, lo, hi, getattr(self, "_Tg_out_last", None))
+        if guess is None and warm_start:
+            guess = getattr(self, "_Tg_out_last", None)
+        Tg_out = self._search(f, lo, hi, guess)
         self._Tg_out_last = Tg_out
         _, m = self._march(Tg_out, m_g, co2_in, m_co2)
         Q = float(m["Q_i"].sum())
         h_stack = (1.0 - bypass) * float(gas.h(Tg_out)) + bypass * float(gas.h(T_gas_in))
         dT = m["Tg"] - m["Tc"]
+        if m["cross"]:
+            warnings.warn(f"Heater: temperature cross in a segment (gas {T_gas_in - 273.15:.1f} C, {m_g:.2f} kg/s; "
+                          f"CO2 {m_co2:.2f} kg/s); the result sits at the thermodynamic limit", RuntimeWarning)
         return {"Q": Q, "T7": float(m["Tc"][-1]), "T_gas_out": float(Tg_out), "T_stack": float(gas.T_of_h(h_stack)),
                 "min_dT": float(dT.min()), "p_out": float(m["p"][-1]), "dp": float(co2_in["p"] - m["p"][-1]),
                 "T_wall_max": float(m["T_wall"].max()), "UA_total": float(m["UA_i"].sum()), "cross": m["cross"],
@@ -268,3 +309,162 @@ class SegmentedHeater:
             raise ValueError("T7 cannot be held even with the largest bypass")
         b = brentq(lambda b: self.solve(T_gas_in, m_gas, co2_in, m_co2, b)["T7"] - T7_target, 0.0, b_max, xtol=1e-7)
         return b, self.solve(T_gas_in, m_gas, co2_in, m_co2, b)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Dynamic model: thermal inertia of tubes and fins
+# ----------------------------------------------------------------------------------------------------------------------
+class DynamicHeater:
+    """Heater with thermal inertia: the 20 segments of SegmentedHeater, each with one lumped metal temperature T_m,i.
+
+    Physics per segment i (gas flows from segment N-1 down to 0, CO2 from 0 up to N-1):
+        gas  -> metal : Q_g,i = m_g cp_g (T_g,in - T_m,i) (1 - exp(-UA_g,i / (m_g cp_g)))
+        metal -> CO2  : Q_c,i = m_c cp_c (T_m,i - T_c,in) (1 - exp(-UA_c,i / (m_c cp_c)))
+        C_i dT_m,i/dt = Q_g,i - Q_c,i
+    The gas and the CO2 are quasi-steady (their own heat capacity and transit time, about 10 s for the CO2, are small next
+    to the metal's), each sees the segment metal at one temperature, and cp is taken at the segment inlet; the outlet
+    temperatures come from the gas table and from CO2 properties at the outlet enthalpy, as in the steady model.
+
+    Conductances: the segment resistance is split with the design shares into a gas side (gas film + fouling + half the
+    wall) and a CO2 side (CO2 film + half the wall). Off-design, the film terms scale with flow and gas properties exactly as
+    in SegmentedHeater. A calibration factor k_i per segment (stored in self.k) is solved at the design point so that the
+    steady state of this model reproduces every design segment duty, hence T7 and the stack temperature, exactly. Off-design
+    steady states differ from SegmentedHeater by the difference between a uniform-metal segment and a pure counterflow
+    segment, which is small with 20 segments (checked in check_heater.py, section F).
+
+    Heat capacity C_i = metal mass (tubes + fins) x cp_metal + CO2 held in the tubes x cp (design values), from the
+    shares file. The metal temperature is the mean of tube and fins; the hottest tube wall and the fin tips are not
+    resolved inside a segment.
+
+    Use:
+        dyn = DynamicHeater(seg, shares)                    # seg: SegmentedHeater of the same design, shares: load_shares()
+        Tm0 = dyn.Tm_design                                  # or dyn.steady(...)["Tm"]
+        res = dyn.simulate(t_eval, inputs, Tm0)              # inputs(t) -> dict(T_gas_in, m_gas, co2_in, m_co2, bypass)
+        Tm1, out = dyn.step(Tm0, dt, inputs_now)             # one step, for coupling to a quasi-steady cycle model"""
+
+    def __init__(self, seg, shares):
+        if not all(k in shares for k in ("M_metal", "V_co2", "rho_c", "cp_c", "cp_metal")):
+            raise KeyError("The shares file has no metal mass / CO2 volume columns: rerun heater_resistance_shares.py")
+        self.seg, self.N, self.gas, self.tr = seg, seg.N, seg.gas, seg.tr
+        self.C = shares["M_metal"] * shares["cp_metal"] + shares["V_co2"] * shares["rho_c"] * shares["cp_c"]   # J/K
+        T_g = seg.Tg_b_des
+        # CO2 temperatures on the design pressure profile of the model (the march's own profile)
+        T_c = np.array([PropsSI("T", "H", h, "P", p, FLUID) for h, p in zip(seg.h_b_des, seg.p_b_des)])
+        self.G_in_des = None if self.tr is None else np.array([self.tr.G(T) for T in T_g[1:]])   # gas inlet (hot end) of each segment
+        cpc_des = [PropsSI("C", "H", h, "P", p, FLUID) for h, p in zip(seg.h_b_des[:-1], seg.p_b_des[:-1])]
+        # design calibration: k_i and T_m,i such that the gas and the CO2 both carry the design duty Q_i of the segment
+        self.k, self.Tm_design = np.ones(self.N), np.zeros(self.N)
+        m_g, m_c = seg.m_gas_des, seg.m_co2_des
+        for i in range(self.N):
+            Q, cpg, cpc = seg.Q_i[i], self._cp_gas(T_g[i + 1]), cpc_des[i]
+            UAg0, UAc0 = self._ua_sides(i, 1.0, 1.0, T_g[i + 1], k=1.0)
+
+            def resid(k):
+                Tm = T_g[i + 1] - Q / (m_g * cpg * (1.0 - np.exp(-k * UAg0 / (m_g * cpg))))
+                return m_c * cpc * (Tm - T_c[i]) * (1.0 - np.exp(-k * UAc0 / (m_c * cpc))) - Q, Tm
+            k = brentq(lambda k: resid(k)[0], 0.3, 20.0, xtol=1e-12)
+            self.k[i], self.Tm_design[i] = k, resid(k)[1]
+
+    # ---- helpers ----
+    def _cp_gas(self, T):
+        return float(self.gas.h(T + 0.5) - self.gas.h(T - 0.5))
+
+    def _ua_sides(self, i, r_g, r_c, Tg_in, k=None):
+        """Gas-side and CO2-side conductances of segment i (W/K) for flow ratios r_g, r_c and gas inlet temperature Tg_in."""
+        s = self.seg
+        Fg = 1.0 if self.tr is None else self.G_in_des[i] / self.tr.G(Tg_in)
+        Rg = s.fg[i] * r_g ** (-s.n_g) * Fg + s.ff[i] + 0.5 * s.fw[i]
+        Rc = s.fc[i] * r_c ** (-s.n_c) + 0.5 * s.fw[i]
+        kk = self.k[i] if k is None else k
+        return kk * s.UA_des[i] / Rg, kk * s.UA_des[i] / Rc
+
+    # ---- one evaluation of the segment balances for given metal temperatures ----
+    def evaluate(self, Tm, T_gas_in, m_gas, co2_in, m_co2, bypass=0.0):
+        """Heat flows and outlet states for metal temperatures Tm (K, array of N). Returns a dict with dTm/dt (K/s)."""
+        seg, gas, N = self.seg, self.gas, self.N
+        m_g = (1.0 - bypass) * m_gas
+        r_g, r_c = m_g / seg.m_gas_des, m_co2 / seg.m_co2_des
+        Qg, Qc = np.zeros(N), np.zeros(N)
+        Tg = np.zeros(N + 1); Tc = np.zeros(N + 1); p = np.zeros(N + 1)
+        UAg, UAc = np.zeros(N), np.zeros(N)
+        # gas: hot end (segment N-1) to cold end
+        Tg[N] = T_gas_in
+        hg = float(gas.h(T_gas_in))
+        for i in range(N - 1, -1, -1):
+            Ug, Uc = self._ua_sides(i, r_g, r_c, Tg[i + 1])
+            UAg[i], UAc[i] = Ug, Uc
+            if m_g > 0.0:
+                cpg = self._cp_gas(Tg[i + 1])
+                Qg[i] = m_g * cpg * (Tg[i + 1] - Tm[i]) * (1.0 - np.exp(-Ug / (m_g * cpg)))
+                hg -= Qg[i] / m_g
+                Tg[i] = float(gas.T_of_h(hg))
+            else:
+                Tg[i] = Tg[i + 1]
+        # CO2: cold end (segment 0) to hot end
+        h_c, Tc[0], p[0] = co2_in["h"], co2_in["T"], co2_in["p"]
+        tab = seg.tab
+        for i in range(N):
+            rho = tab.rho(h_c, p[i]) if tab is not None else PropsSI("D", "H", h_c, "P", p[i], FLUID)
+            cpc = PropsSI("C", "H", h_c, "P", p[i], FLUID)
+            Qc[i] = m_co2 * cpc * (Tm[i] - Tc[i]) * (1.0 - np.exp(-UAc[i] / (m_co2 * cpc)))
+            p[i + 1] = p[i] - seg.dp_des[i] * (seg.rho_des[i] / rho) * r_c ** (2.0 - seg.b_fric[i])
+            h_c += Qc[i] / m_co2
+            Tc[i + 1] = tab.T(h_c, p[i + 1]) if tab is not None else PropsSI("T", "H", h_c, "P", p[i + 1], FLUID)
+        h_stack = (1.0 - bypass) * hg + bypass * float(gas.h(T_gas_in))
+        return {"dTm_dt": (Qg - Qc) / self.C, "Q_gas": float(Qg.sum()), "Q_co2": float(Qc.sum()), "Qg_i": Qg, "Qc_i": Qc,
+                "T7": float(Tc[-1]), "T_gas_out": float(Tg[0]), "T_stack": float(gas.T_of_h(h_stack)), "p_out": float(p[-1]),
+                "dp": float(co2_in["p"] - p[-1]), "Tm_max": float(np.max(Tm)), "T_gas": Tg, "T_co2": Tc, "Tm": np.asarray(Tm)}
+
+    # ---- steady state of the dynamic model ----
+    def steady(self, T_gas_in, m_gas, co2_in, m_co2, bypass=0.0, Tm0=None):
+        """Metal temperatures with dTm/dt = 0 (Newton on the N heat balances)."""
+        from scipy.optimize import fsolve
+        x0 = self.Tm_design if Tm0 is None else np.asarray(Tm0, float)
+        f = lambda Tm: self.evaluate(Tm, T_gas_in, m_gas, co2_in, m_co2, bypass)["dTm_dt"] * self.C / 1e3   # kW
+        Tm, info, ier, msg = fsolve(f, x0, full_output=True, xtol=1e-10)
+        if ier != 1:
+            warnings.warn(f"DynamicHeater.steady: {msg}", RuntimeWarning)
+        out = self.evaluate(Tm, T_gas_in, m_gas, co2_in, m_co2, bypass)
+        out["Tm"] = Tm
+        return out
+
+    # ---- time integration ----
+    def time_constants(self, r_g=1.0, r_c=1.0, T_gas_in=None):
+        """Metal time constant of each segment, C_i / (UA_g,i + UA_c,i), s (at the design gas temperature profile if
+        T_gas_in is None)."""
+        T = self.seg.Tg_cold_des if T_gas_in is None else np.full(self.N, T_gas_in)
+        return np.array([self.C[i] / sum(self._ua_sides(i, r_g, r_c, T[i])) for i in range(self.N)])
+
+    def simulate(self, t_eval, inputs, Tm0=None, max_step=None, method="LSODA"):
+        """Integrate from t_eval[0] to t_eval[-1]. inputs(t) returns dict(T_gas_in, m_gas, co2_in, m_co2[, bypass]).
+        Returns a DataFrame with T7, duties, stack and gas outlet temperature, CO2 pressure drop, hottest metal
+        temperature and the metal temperature of every segment (columns Tm_1 ... Tm_N, K; 1 = CO2 inlet end) at t_eval."""
+        from scipy.integrate import solve_ivp
+        t_eval = np.asarray(t_eval, float)
+        x0 = self.Tm_design if Tm0 is None else np.asarray(Tm0, float)
+        if max_step is None:
+            max_step = 0.5 * float(self.time_constants().min())
+
+        def rhs(t, Tm):
+            u = inputs(t)
+            return self.evaluate(Tm, u["T_gas_in"], u["m_gas"], u["co2_in"], u["m_co2"], u.get("bypass", 0.0))["dTm_dt"]
+        sol = solve_ivp(rhs, (t_eval[0], t_eval[-1]), x0, t_eval=t_eval, method=method, max_step=max_step, rtol=1e-6, atol=1e-4)
+        if not sol.success:
+            warnings.warn(f"DynamicHeater.simulate: {sol.message}", RuntimeWarning)
+        rows = []
+        for j, t in enumerate(sol.t):
+            u = inputs(t)
+            o = self.evaluate(sol.y[:, j], u["T_gas_in"], u["m_gas"], u["co2_in"], u["m_co2"], u.get("bypass", 0.0))
+            rows.append({"t (s)": t, "T7 (K)": o["T7"], "Q_gas (W)": o["Q_gas"], "Q_co2 (W)": o["Q_co2"],
+                         "T_stack (K)": o["T_stack"], "T_gas_out (K)": o["T_gas_out"], "dp (Pa)": o["dp"], "Tm_max (K)": o["Tm_max"],
+                         **{f"Tm_{i + 1} (K)": sol.y[i, j] for i in range(self.N)}})
+        return pd.DataFrame(rows)
+
+    def step(self, Tm, dt, u, method="LSODA"):
+        """Advance the metal temperatures by dt (s) with constant inputs u (dict as in simulate). Returns (Tm_new, outputs).
+        For coupling to a quasi-steady cycle model: solve the cycle with the heater outputs of Tm, then call step."""
+        from scipy.integrate import solve_ivp
+        f = lambda t, x: self.evaluate(x, u["T_gas_in"], u["m_gas"], u["co2_in"], u["m_co2"], u.get("bypass", 0.0))["dTm_dt"]
+        sol = solve_ivp(f, (0.0, dt), np.asarray(Tm, float), method=method, rtol=1e-6, atol=1e-4)
+        Tm1 = sol.y[:, -1]
+        return Tm1, self.evaluate(Tm1, u["T_gas_in"], u["m_gas"], u["co2_in"], u["m_co2"], u.get("bypass", 0.0))

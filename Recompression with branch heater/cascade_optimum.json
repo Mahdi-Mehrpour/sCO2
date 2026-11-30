@@ -1,0 +1,32 @@
+{
+  "z": [
+    0.0,
+    0.31152532570276664,
+    370.24307438121207,
+    3.2467532467532467
+  ],
+  "names": [
+    "x",
+    "y",
+    "T_b",
+    "pr"
+  ],
+  "metrics": {
+    "kind": "cascade",
+    "x": 0.0,
+    "y": 0.31152532570276664,
+    "T_b (C)": 370.24307438121207,
+    "pr": 3.2467532467532467,
+    "p_max (MPa)": 25.0,
+    "Net power, shaft (MW)": 9.300104199635731,
+    "System exergy efficiency (%)": 53.3684319996362,
+    "Cycle thermal efficiency (%)": 34.12508284137551,
+    "Heat taken from the gas (MW)": 27.252986440694205,
+    "Share of the available heat (%)": 91.3636597107588,
+    "Gas stack temperature (C)": 199.19198920452396,
+    "CO2 mass flow (kg/s)": 81.7692085823036,
+    "HTR min dT (K)": 9.99999998393696,
+    "LTR min dT (K)": 33.12061413952836,
+    "Limiting constraint": "main heater pinch"
+  }
+}

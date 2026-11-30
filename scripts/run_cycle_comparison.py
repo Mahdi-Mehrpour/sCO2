@@ -13,6 +13,8 @@ than the electrical figures of the plant model). Net power is proportional to th
 efficiency here, because the gas is the same.
 
 Steps (run one at a time or all):  python scripts/run_cycle_comparison.py [--steps simple,cascade,split,compare]
+Extra step: --steps t7 / --steps prx  -> net power, efficiencies and stack temperature against T7 / against the pressure ratio
+(x re-optimised at each point; Simple-Recompression/simple_t7_sweep.png, simple_pr_sweep.png)
 Extra step: --steps assumptions  -> table of the design assumptions of the simple recompression cycle and a
 summary of the waste heat condition (Simple-Recompression/simple_assumptions.png)
 Results:
@@ -45,6 +47,7 @@ from sco2.plant_splitflow import get_gas
 
 K = 273.15
 T7 = 550.0 + K
+T1K = 32.0 + K                               # main compressor inlet temperature (K); changed only by the t1 step
 P1 = 7.7e6
 P_MAX = 25e6
 PR_MAX = P_MAX / P1                        # 3.2468
@@ -57,6 +60,14 @@ DIRS = {"simple": Path("Simple-Recompression"), "cascade": Path("Recompression w
 TITLE = {"simple": "Simple recompression (one heater)", "cascade": "Recompression with a branch heater",
          "split": "Split-flow, no recompressor"}
 BLUE, ORANGE, AQUA, GREY = "#2a78d6", "#eb6834", "#1baf7a", "#888888"
+EXERGY_C = "#7a4fd1"                        # exergy efficiency curves
+# Efficiencies, all with the net shaft power W as the output:
+#   energy efficiency, captured heat      = W / Q taken by the cycle from the gas
+#   energy efficiency, available heat     = W / Q the gas could give down to the stack limit (150 C)
+#   exergy efficiency, captured exergy    = W / exergy given up by the gas in the heater(s)
+#   exergy efficiency, available exergy   = W / exergy the gas could give down to the stack limit
+EFF_COLS = ["Energy efficiency, captured heat (%)", "Energy efficiency, available heat (%)",
+            "Exergy efficiency, captured exergy (%)", "Exergy efficiency, available exergy (%)"]
 
 # ---- the three layouts: variables, bounds, and how to run them -----------------------------------------
 # The pressure ratio is NOT optimised: it is fixed by the maximum pressure, pr = P_MAX / P1 (no cost model yet).
@@ -71,7 +82,7 @@ def run(kind, z, pr=None):
     """(cycle result, gas-coupling result) for one design vector (pr defaults to the fixed PR_MAX)."""
     pr = PR_MAX if pr is None else pr
     if kind == "simple":
-        res = recompression_adv(x=z[0], pr=pr, T7=T7)
+        res = recompression_adv(x=z[0], pr=pr, T7=T7, T1=T1K, p1=P1)
         return res, couple_heater(res, GAS, TIN, MG, dT_pinch=DTP, T_stack_min=TMIN)
     if kind == "cascade":
         res = recompression_cascade(x=z[0], y=z[1], T_b=z[2] + K, pr=pr, T7=T7, check_pinch=True)
@@ -128,10 +139,15 @@ def metrics(kind, z, pr=None):
     W = hs["m_co2"] * res["w_net"]
     names = LAYOUT[kind]["names"]
     zz = dict(zip(names, [float(v) for v in z]))
+    ex_gas_in = MG * float(GAS.ex(TIN))                                  # physical exergy of the gas at the inlet
+    ex_taken = ex_gas_in - MG * float(GAS.ex(hs["T_out"]))               # exergy given up by the gas in the cycle heater(s)
+    ex_avail = ex_gas_in - MG * float(GAS.ex(TMIN))                      # exergy given up if the gas cooled to the stack limit
     return {"kind": kind, "x": zz.get("x", 0.0), "y": zz.get("y", 0.0),
             "T_b (C)": zz.get("T_b", float("nan")), "pr": pr, "p_max (MPa)": pr * P1 / 1e6,
             "Net power, shaft (MW)": W / 1e6, "System exergy efficiency (%)": W / hs["ex_in"] * 100,
             "Cycle thermal efficiency (%)": res["eta"] * 100,
+            EFF_COLS[0]: W / hs["Q"] * 100, EFF_COLS[1]: W / hs["Q_max"] * 100,
+            EFF_COLS[2]: W / ex_taken * 100, EFF_COLS[3]: W / ex_avail * 100,
             "Heat taken from the gas (MW)": hs["Q"] / 1e6,
             "Share of the available heat (%)": hs["Q"] / hs["Q_max"] * 100,
             "Gas stack temperature (C)": hs["T_out"] - K, "CO2 mass flow (kg/s)": hs["m_co2"],
@@ -184,6 +200,7 @@ def x_scan(kind, z_opt):
             rows.append({"x": x, "Net power (MW)": m["Net power, shaft (MW)"],
                          "System exergy efficiency (%)": m["System exergy efficiency (%)"],
                          "Cycle thermal efficiency (%)": m["Cycle thermal efficiency (%)"],
+                         **{c: m[c] for c in EFF_COLS},
                          "Gas stack temperature (C)": m["Gas stack temperature (C)"],
                          "CO2 mass flow (kg/s)": m["CO2 mass flow (kg/s)"],
                          "pr": m["pr"], "HTR min dT (K)": m["HTR min dT (K)"], "LTR min dT (K)": m["LTR min dT (K)"],
@@ -206,6 +223,7 @@ def pr_scan(kind, z, m, folder):
             rows.append({"pr": pr, "p_max (MPa)": pr * P1 / 1e6, "Net power (MW)": mm["Net power, shaft (MW)"],
                          "Energy efficiency (%)": mm["Cycle thermal efficiency (%)"],
                          "System exergy efficiency (%)": mm["System exergy efficiency (%)"],
+                         **{c: mm[c] for c in EFF_COLS},
                          "Gas stack temperature (C)": mm["Gas stack temperature (C)"],
                          "HTR min dT (K)": mm["HTR min dT (K)"], "LTR min dT (K)": mm["LTR min dT (K)"],
                          "Recuperator limit met": violation(res) < 1e-6})
@@ -214,10 +232,17 @@ def pr_scan(kind, z, m, folder):
                          "Recuperator limit met": False})
     sc = pd.DataFrame(rows)
     sc.round(5).to_csv(folder / f"{kind}_pr_scan.csv", index=False, encoding="utf-8-sig")
+    plot_pr(kind, sc, z, folder)
+
+
+def plot_pr(kind, sc, z, folder):
+    """Energy and exergy efficiency (left axis) and net power (right axis) against the pressure ratio."""
     fig, ax = plt.subplots(figsize=(7.2, 4.6))
     ax2 = ax.twinx()
     ax.plot(sc["pr"], sc["Energy efficiency (%)"], color=AQUA, lw=2, marker="^", ms=5,
-            label="energy efficiency (left axis)")
+            label="energy efficiency, captured (left axis)")
+    ax.plot(sc["pr"], sc[EFF_COLS[2]], color=EXERGY_C, lw=1.6, ls="--", marker="s", ms=7,
+            mfc="none", label="exergy efficiency, captured (left axis)")
     ax2.plot(sc["pr"], sc["Net power (MW)"], color=BLUE, lw=2, marker="o", ms=5, label="net power (right axis)")
     bad = ~sc["Recuperator limit met"].astype(bool).to_numpy()
     handles = ax.get_lines() + ax2.get_lines()
@@ -229,7 +254,7 @@ def pr_scan(kind, z, m, folder):
     ax.annotate(f"design: pr = {PR_MAX:.3f} ({P_MAX / 1e6:.0f} MPa)", (PR_MAX, 0.5), xycoords=("data", "axes fraction"),
                 xytext=(-5, 0), textcoords="offset points", fontsize=8, rotation=90, va="center", ha="right")
     ax.set_xlabel("Pressure ratio (maximum pressure = pr x p1)")
-    ax.set_ylabel("Energy efficiency (%)")
+    ax.set_ylabel("Efficiency (%)")
     ax2.set_ylabel("Net power, shaft (MW)")
     top = ax.secondary_xaxis("top", functions=(lambda r: r * P1 / 1e6, lambda p: p * 1e6 / P1))
     top.set_xlabel("Maximum pressure (MPa)")
@@ -433,14 +458,27 @@ def plot_scan(kind, sc, m, folder):
     x = sc["x"]
     ax, ax2 = axes[0], axes[0].twinx()
     ax.plot(x, sc["Cycle thermal efficiency (%)"], color=AQUA, lw=2, marker="^", ms=5,
-            label="energy efficiency (left axis)")
+            label="energy efficiency, captured (left axis)")
+    ax.plot(x, sc[EFF_COLS[2]], color=EXERGY_C, lw=1.6, ls="--", marker="s", ms=7, mfc="none",
+            label="exergy efficiency, captured (left axis)")
     ax2.plot(x, sc["Net power (MW)"], color=BLUE, lw=2, marker="o", ms=5, label="net power (right axis)")
-    ax.set_ylabel("Energy efficiency (%)")
+    ax.set_ylabel("Efficiency (%)")
     ax2.set_ylabel("Net power, shaft (MW)")
     ax.legend(handles=ax.get_lines() + ax2.get_lines(), frameon=False, fontsize=8, loc="lower left")
-    axes[1].plot(x, sc["Gas stack temperature (C)"], color=ORANGE, lw=2, marker="s", ms=5)
+    axes[1].plot(x, sc["Gas stack temperature (C)"], color=ORANGE, lw=2, marker="s", ms=5,
+                 label="stack temperature (left)")
     axes[1].axhline(TMIN - K, color=GREY, lw=1, ls=":")
     axes[1].set_ylabel("Gas stack temperature (C)")
+    axes[1].set_ylim(0, None)
+    ax3 = axes[1].twinx()                                  # efficiencies on the total heat and exergy available in the gas
+    ax3.plot(x, sc[EFF_COLS[1]], color=AQUA, lw=2, marker="^", ms=5,
+             label=f"energy eff., available to {TMIN - K:.0f} C (right)")
+    ax3.plot(x, sc[EFF_COLS[3]], color=EXERGY_C, lw=1.6, ls="--", marker="s", ms=7, mfc="none",
+             label=f"exergy eff., available to {TMIN - K:.0f} C (right)")
+    ax3.set_ylabel("Efficiency on available heat / exergy (%)")
+    ax3.set_ylim(0, None)
+    ax3.spines["top"].set_visible(False)
+    axes[1].legend(handles=axes[1].get_lines()[:1] + ax3.get_lines(), frameon=False, fontsize=8, loc="lower left")
     axes[2].plot(x, sc["CO2 mass flow (kg/s)"], color="#6250d6", lw=2, marker="D", ms=5)
     axes[2].set_ylabel("CO2 mass flow (kg/s)")
     for a in (ax, axes[1], axes[2]):
@@ -449,7 +487,7 @@ def plot_scan(kind, sc, m, folder):
         a.grid(True, color="#dddddd", lw=0.6)
     for txt, dx, ha in ((f"optimum x = {m['x']:.3f}", -4, "right"),
                         (f"LTR pinch = {m['LTR min dT (K)']:.1f} K", 4, "left")):
-        ax.annotate(txt, (m["x"], 0.45), xycoords=("data", "axes fraction"), xytext=(dx, 0),
+        ax.annotate(txt, (m["x"], 0.62), xycoords=("data", "axes fraction"), xytext=(dx, 0),
                     textcoords="offset points", fontsize=8, rotation=90, va="center", ha=ha)
     for a in (ax, ax2, axes[1], axes[2]):
         a.spines["top"].set_visible(False)
@@ -859,10 +897,584 @@ def do_states():
     print(f"Saved in '{folder}': simple_schematic.png, simple_state_table.png, simple_state_table.csv")
 
 
+# ---- T-s diagram of the simple recompression cycle -------------------------------------------------------
+TS_OFFSET = {1: (-11, -7), 2: (-11, 5), 3: (-11, -8), 4: (10, 7), 5: (-12, 8), 6: (-10, 6), 7: (7, 7),
+             8: (9, 4), 9: (9, -8), 10: (9, -8)}           # label offsets in points, chosen for the design point
+
+
+def _ts_path(st, a, b, mode, n=30):
+    """(T in C, s in kJ/kg K) of the process a -> b in n steps: enthalpy linear, pressure linear (heat
+    exchangers) or geometric (compressors and turbine)."""
+    f = np.linspace(0.0, 1.0, n + 1)
+    h = st[a]["h"] + f * (st[b]["h"] - st[a]["h"])
+    p = st[a]["p"] * (st[b]["p"] / st[a]["p"]) ** f if mode == "geo" else st[a]["p"] + f * (st[b]["p"] - st[a]["p"])
+    T = np.array([PropsSI("T", "H", hh, "P", pp, "CO2") for hh, pp in zip(h, p)]) - K
+    s = np.array([PropsSI("S", "H", hh, "P", pp, "CO2") for hh, pp in zip(h, p)]) / 1e3
+    return T, s
+
+
+def plot_ts(res, m, folder):
+    """T-s diagram: saturation dome, the 7.7 and 25 MPa isobars, the cycle processes and the state numbers."""
+    st = res["states"]
+    fig, ax = plt.subplots(figsize=(8.6, 6.0))
+    Tc = PropsSI("Tcrit", "CO2")
+    Tsat = np.linspace(273.15, Tc - 0.02, 80)
+    for q in (0, 1):
+        ax.plot([PropsSI("S", "T", t, "Q", q, "CO2") / 1e3 for t in Tsat], Tsat - K, color="#999999", lw=1.0)
+    ax.plot(PropsSI("S", "T", Tc, "Q", 0, "CO2") / 1e3, Tc - K, marker="*", ms=12, color="#444444", ls="none",
+            zorder=4)
+    Tg = np.linspace(273.15, 873.15, 60)
+    for pp in (P1, P_MAX):
+        sg = [PropsSI("S", "T", t, "P", pp, "CO2") / 1e3 for t in Tg]
+        ax.plot(sg, Tg - K, color="#bbbbbb", lw=0.9, ls=":")
+        ax.annotate(f"{pp / 1e6:g} MPa", (sg[-1], Tg[-1] - K), xytext=(0, 4), textcoords="offset points",
+                    fontsize=8, color="#777777", ha="center")
+    heater, rec_c, cool = "#e34948", ORANGE, BLUE
+    proc = [((6, 7), "lin", heater), ((2, 3), "lin", rec_c), ((5, 6), "lin", rec_c),
+            ((8, 9), "lin", cool), ((9, 10), "lin", cool), ((10, 1), "lin", cool),
+            ((1, 2), "geo", "black"), ((10, 4), "geo", "black"), ((7, 8), "geo", "black")]
+    for (a, b), mode, col in proc:
+        T, s = _ts_path(st, a, b, mode)
+        ax.plot(s, T, color=col, lw=2.0)
+    for a in (3, 4):                                        # mixing of the two streams at state 5
+        T, s = _ts_path(st, a, 5, "lin", n=6)
+        ax.plot(s, T, color=GREY, lw=1.4, ls="--")
+    pts = {}
+    for k in range(1, 11):
+        h, pk = float(st[k]["h"]), float(st[k]["p"])
+        pts[k] = (PropsSI("S", "H", h, "P", pk, "CO2") / 1e3, PropsSI("T", "H", h, "P", pk, "CO2") - K)
+        ax.plot(*pts[k], marker="o", ms=4.5, color="black", zorder=5)
+        dx, dy = TS_OFFSET[k]
+        ax.annotate(str(k), pts[k], xytext=(dx, dy), textcoords="offset points", ha="center", va="center",
+                    fontsize=9, zorder=6,
+                    bbox=dict(boxstyle="circle,pad=0.18", fc="white", ec="black", lw=0.9))
+    ax.set_xlabel("Specific entropy s (kJ/kg K)")
+    ax.set_ylabel("Temperature (C)")
+    ax.set_ylim(0, 620)
+    ax.grid(True, color="#dddddd", lw=0.6)
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+    ax.legend(handles=[Line2D([0], [0], color=heater, lw=2, label="gas heater (CO2 side)"),
+                       Line2D([0], [0], color=rec_c, lw=2, label="recuperators, cold side"),
+                       Line2D([0], [0], color=cool, lw=2, label="recuperators, hot side and cooler"),
+                       Line2D([0], [0], color="black", lw=2, label="compression and expansion"),
+                       Line2D([0], [0], color=GREY, lw=1.4, ls="--", label="mixing at state 5"),
+                       Line2D([0], [0], marker="*", ms=12, color="#444444", ls="none", label="critical point")],
+              frameon=False, fontsize=9, loc="upper left")
+    ax.set_title(f"Simple recompression cycle: T-s diagram (x = {m['x']:.3f}, 25 MPa maximum pressure)", fontsize=11)
+    fig.tight_layout()
+    fig.savefig(folder / "simple_ts_diagram.png", dpi=200)
+    plt.close(fig)
+
+
+def do_ts():
+    folder = DIRS["simple"]
+    path = folder / "simple_optimum.json"
+    if not path.exists():
+        raise SystemExit("Run the 'simple' step first (it writes simple_optimum.json).")
+    m, res, hs = metrics("simple", json.load(open(path))["z"])
+    plot_ts(res, m, folder)
+    print(f"Saved in '{folder}': simple_ts_diagram.png")
+
+
+def do_replot():
+    """Redraw the x-scan, pinch and pressure-ratio figures from the saved CSV files (no new optimisation);
+    the four efficiencies are recomputed for each saved point when the CSV files do not have them yet."""
+    folder = DIRS["simple"]
+    d = json.load(open(folder / "simple_optimum.json"))
+    m = metrics("simple", d["z"])[0]                      # design point, recomputed (includes the four efficiencies)
+    sc = pd.read_csv(folder / "simple_x_scan.csv")
+    prs = pd.read_csv(folder / "simple_pr_scan.csv")
+    if not all(c in sc.columns for c in EFF_COLS):
+        vals = []
+        for x in sc["x"]:
+            try:
+                mm = metrics("simple", [float(x)])[0]
+                vals.append([mm[c] for c in EFF_COLS])
+            except Exception:
+                vals.append([np.nan] * 4)
+        sc[EFF_COLS] = vals
+        sc.round(5).to_csv(folder / "simple_x_scan.csv", index=False, encoding="utf-8-sig")
+    if not all(c in prs.columns for c in EFF_COLS):
+        vals = []
+        for pr in prs["pr"]:
+            try:
+                mm = metrics("simple", d["z"], float(pr))[0]
+                vals.append([mm[c] for c in EFF_COLS])
+            except Exception:
+                vals.append([np.nan] * 4)
+        prs[EFF_COLS] = vals
+        prs.round(5).to_csv(folder / "simple_pr_scan.csv", index=False, encoding="utf-8-sig")
+    plot_scan("simple", sc, m, folder)
+    plot_pinch("simple", sc, m, folder)
+    plot_pr("simple", prs, d["z"], folder)
+    cols = ["Heat taken from the gas (MW)", "Net power, shaft (MW)"] + EFF_COLS
+    print("At the design point:")
+    for c in cols:
+        print(f"  {c}: {m[c]:.2f}" if c in m else f"  {c}: (run the 'simple' step again to store it)")
+    print(f"Saved in '{folder}': simple_x_scan.png, simple_x_scan_pinch.png, simple_pr_scan.png")
+
+
+# ---- sensitivity to the gas inlet temperature (flow fixed), x and T7 re-optimised --------------------------
+T7_CAP = 700.0            # C, highest turbine inlet temperature allowed: the STEP 10 MWe sCO2 turbine targets >= 700 C
+GAS_T_GRID = [600.0, 650.0, 684.54, 700.0, 750.0, 800.0, 850.0, 900.0, 950.0]     # C (684.54 = design gas)
+
+
+def do_gas():
+    """For each gas inlet temperature (mass flow and composition fixed): find x and the turbine inlet temperature T7
+    (limited by T7_CAP and by the heater pinch) that give the maximum net power, then report the four efficiencies.
+    The module values TIN and T7 are changed temporarily and restored at the end."""
+    folder = DIRS["simple"]
+    folder.mkdir(parents=True, exist_ok=True)
+    tin0, t70 = globals()["TIN"], globals()["T7"]
+    rows, prev = [], None
+    try:
+        for Tc in GAS_T_GRID:
+            globals()["TIN"] = Tc + K
+            hi7 = min(T7_CAP, Tc - DTP - 1.0)
+            if hi7 < 450.0:
+                print(f"  gas {Tc:.0f} C: too cold for a turbine inlet of 450 C with a {DTP:g} K pinch; skipped")
+                continue
+
+            def f(z):
+                globals()["T7"] = z[1] + K
+                return objective("simple", [z[0]])
+            starts = [[0.27, hi7]] + ([prev] if prev is not None else [])
+            z, fv = search(f, [0.0, 450.0], [0.6, hi7], starts=starts, n_lhs=80, n_nm=2, maxfev=150)
+            globals()["T7"] = z[1] + K
+            m, res, hs = metrics("simple", [z[0]])
+            ok = violation(res) < 1e-6
+            prev = [float(z[0]), float(z[1])]
+            row = {"Gas inlet T (C)": Tc, "x": float(z[0]), "T7 (C)": float(z[1]), "T7 at the limit": bool(z[1] > hi7 - 0.5),
+                   "Net power (MW)": m["Net power, shaft (MW)"], "Heat taken from the gas (MW)": m["Heat taken from the gas (MW)"],
+                   "Share of the available heat (%)": m["Share of the available heat (%)"],
+                   "Gas stack temperature (C)": m["Gas stack temperature (C)"],
+                   **{c: m[c] for c in EFF_COLS}, "Recuperator limit met": ok}
+            rows.append(row)
+            print(f"  gas {Tc:6.1f} C: x = {z[0]:.3f}, T7 = {z[1]:.0f} C, net power {row['Net power (MW)']:.2f} MW, "
+                  f"energy eff. {m[EFF_COLS[0]]:.1f} / {m[EFF_COLS[1]]:.1f} %, exergy eff. {m[EFF_COLS[2]]:.1f} / "
+                  f"{m[EFF_COLS[3]]:.1f} %  (captured / available)", flush=True)
+            pd.DataFrame(rows).round(4).to_csv(folder / "simple_gas_temperature.csv", index=False, encoding="utf-8-sig")
+    finally:
+        globals()["TIN"], globals()["T7"] = tin0, t70
+    sc = pd.DataFrame(rows)
+    plot_gas(sc, folder)
+    print(f"Saved in '{folder}': simple_gas_temperature.csv, simple_gas_temperature.png")
+
+
+def plot_gas(sc, folder):
+    fig, axes = plt.subplots(1, 3, figsize=(15.0, 4.2))
+    x = sc["Gas inlet T (C)"]
+    ax, ax2 = axes[0], axes[0].twinx()
+    ax.plot(x, sc["Net power (MW)"], color=BLUE, lw=2, marker="o", ms=5, label="net power (left axis)")
+    ax2.plot(x, sc["T7 (C)"], color=ORANGE, lw=1.8, ls="--", marker="s", ms=6, mfc="none",
+             label="turbine inlet T7 (right axis)")
+    ax2.axhline(T7_CAP, color=GREY, lw=1, ls=":")
+    ax.set_ylabel("Net power, shaft (MW)")
+    ax2.set_ylabel("Turbine inlet temperature T7 (C)")
+    ax.legend(handles=ax.get_lines() + ax2.get_lines()[:1], frameon=False, fontsize=8, loc="lower right")
+    axes[1].plot(x, sc[EFF_COLS[0]], color=AQUA, lw=2, marker="^", ms=5, label="energy efficiency")
+    axes[1].plot(x, sc[EFF_COLS[2]], color=EXERGY_C, lw=1.6, ls="--", marker="s", ms=7, mfc="none", label="exergy efficiency")
+    axes[1].set_title("Input: heat and exergy captured by the cycle", fontsize=10)
+    axes[2].plot(x, sc[EFF_COLS[1]], color=AQUA, lw=2, marker="^", ms=5, label="energy efficiency")
+    axes[2].plot(x, sc[EFF_COLS[3]], color=EXERGY_C, lw=1.6, ls="--", marker="s", ms=7, mfc="none", label="exergy efficiency")
+    axes[2].set_title(f"Input: heat and exergy available down to {TMIN - K:.0f} C", fontsize=10)
+    for a in axes[1:]:
+        a.set_ylabel("Efficiency (%)")
+        a.legend(frameon=False, fontsize=9, loc="best")
+    for a in (ax, axes[1], axes[2]):
+        a.axvline(TIN - K, color=GREY, lw=1, ls="--")                       # the design gas
+        a.set_xlabel("Gas inlet temperature (C)")
+        a.grid(True, color="#dddddd", lw=0.6)
+    for a in (ax, ax2, axes[1], axes[2]):
+        a.spines["top"].set_visible(False)
+    fig.suptitle(f"Simple recompression: effect of the gas inlet temperature (flow {MG:.1f} kg/s; x and T7 re-optimised, "
+                 f"T7 <= {T7_CAP:.0f} C; dashed line = design gas)", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(folder / "simple_gas_temperature.png", dpi=170)
+    plt.close(fig)
+
+
+# ---- one-parameter sweeps at the design gas with x re-optimised: T7 and the pressure ratio -----------------
+STACK_C = "#c0392b"
+
+
+def plot_three(sc, xcol, xlabel, folder, fname, title, design, design_label, top_axis=None,
+               leg3=("center left", (0.04, 0.63))):
+    """Three panels against one parameter: net power (+ heat taken), efficiencies on the captured basis,
+    efficiencies on the available basis (+ gas stack temperature on the right axis)."""
+    fig, axes = plt.subplots(1, 3, figsize=(15.0, 4.4))
+    x = sc[xcol]
+    ax, ax2 = axes[0], axes[0].twinx()
+    ax.plot(x, sc["Net power (MW)"], color=BLUE, lw=2, marker="o", ms=5, label="net power (left axis)")
+    ax2.plot(x, sc["Heat taken from the gas (MW)"], color=ORANGE, lw=1.8, ls="--", marker="s", ms=6, mfc="none",
+             label="heat taken from the gas (right axis)")
+    ax.set_ylabel("Net power, shaft (MW)")
+    ax2.set_ylabel("Heat taken from the gas (MW)")
+    ax.legend(handles=ax.get_lines() + ax2.get_lines()[:1], frameon=False, fontsize=8, loc="best")
+    axes[1].plot(x, sc[EFF_COLS[0]], color=AQUA, lw=2, marker="^", ms=5, label="energy efficiency")
+    axes[1].plot(x, sc[EFF_COLS[2]], color=EXERGY_C, lw=1.6, ls="--", marker="s", ms=7, mfc="none", label="exergy efficiency")
+    axes[1].set_title("Input: heat and exergy captured by the cycle", fontsize=10)
+    axes[1].set_ylabel("Efficiency (%)")
+    axes[1].legend(frameon=False, fontsize=9, loc="best")
+    a3, a3b = axes[2], axes[2].twinx()
+    a3.plot(x, sc[EFF_COLS[1]], color=AQUA, lw=2, marker="^", ms=5, label="energy eff. (left)")
+    a3.plot(x, sc[EFF_COLS[3]], color=EXERGY_C, lw=1.6, ls="--", marker="s", ms=7, mfc="none",
+            label="exergy eff. (left)")
+    a3b.plot(x, sc["Gas stack temperature (C)"], color=STACK_C, lw=1.8, ls=":", marker="d", ms=6,
+             label="stack T (right)")
+    a3.set_title(f"Input: heat and exergy available down to {TMIN - K:.0f} C", fontsize=10)
+    a3.set_ylabel("Efficiency (%)")
+    a3b.set_ylabel("Gas stack temperature (C)")
+    a3.legend(handles=a3.get_lines() + a3b.get_lines(), frameon=True, framealpha=0.9, edgecolor="none", fontsize=7,
+              handlelength=1.6, labelspacing=0.3, borderpad=0.3, loc=leg3[0], bbox_to_anchor=leg3[1])   # in the free area
+    for a in (ax, axes[1], a3):
+        a.axvline(design, color=GREY, lw=1, ls="--")
+        a.set_xlabel(xlabel)
+        a.grid(True, color="#dddddd", lw=0.6)
+        a.spines["top"].set_visible(False)
+        if top_axis is not None:
+            t = a.secondary_xaxis("top", functions=top_axis[0])
+            t.set_xlabel(top_axis[1])
+    for a in (ax2, a3b):
+        a.spines["top"].set_visible(False)
+    fig.suptitle(f"{title}; dashed line = {design_label}", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(folder / fname, dpi=170)
+    plt.close(fig)
+
+
+def _ua_segments(dT, Q, f=None):
+    """UA = sum of (duty of each equal-duty segment) / (mean temperature difference of the segment), in W/K."""
+    dT = np.asarray(dT, float)
+    if dT.min() <= 0.0:
+        return float("inf")
+    w = np.full(len(dT) - 1, 1.0 / (len(dT) - 1)) if f is None else np.diff(np.asarray(f, float))
+    return float(np.sum(Q * w / (0.5 * (dT[:-1] + dT[1:]))))
+
+
+def size_indicators(res, hs, x):
+    """Indicators of the hardware size of the simple recompression cycle at one design point: UA of the HTR, LTR
+    and gas heater (20 equal-duty segments, the same method as the profile figures), cooler duty and the powers of
+    the turbine and the two compressors. All from the state table (enthalpies, flows (1-x) m, x m and m)."""
+    st, m = res["states"], hs["m_co2"]
+    h = lambda i: st[i]["h"]
+    f, th, tc = exchanger_profile(res, hot=(8, 9), cold=(5, 6))
+    q_htr = m * (h(8) - h(9))
+    ua_htr = _ua_segments(th - tc, q_htr)
+    f, th, tc = exchanger_profile(res, hot=(9, 10), cold=(2, 3))
+    q_ltr = m * (h(9) - h(10))
+    ua_ltr = _ua_segments(th - tc, q_ltr)
+    ua_heat = _ua_segments(np.asarray(hs["T_gas"]) - np.asarray(hs["T_co2"]), hs["Q"], hs["f"])
+    w_t, w_mc, w_rc = m * (h(7) - h(8)), (1 - x) * m * (h(2) - h(1)), x * m * (h(4) - h(10))
+    q_cool = (1 - x) * m * (h(10) - h(1))
+    w_net = w_t - w_mc - w_rc
+    return {"CO2 mass flow (kg/s)": m, "UA HTR (MW/K)": ua_htr / 1e6, "UA LTR (MW/K)": ua_ltr / 1e6,
+            "UA heater (MW/K)": ua_heat / 1e6, "UA total (MW/K)": (ua_htr + ua_ltr + ua_heat) / 1e6,
+            "HTR duty (MW)": q_htr / 1e6, "LTR duty (MW)": q_ltr / 1e6,
+            "Cooler duty (MW)": q_cool / 1e6, "Rejected heat per MW net (-)": q_cool / w_net,
+            "Turbine power (MW)": w_t / 1e6, "Main compressor power (MW)": w_mc / 1e6,
+            "Recompressor power (MW)": w_rc / 1e6, "Compressor share of turbine power (%)": (w_mc + w_rc) / w_t * 100,
+            "Energy balance check (%)": (hs["Q"] - q_cool - w_net) / w_net * 100}
+
+
+def _sweep_row(par, val, m, res, hs):
+    return {par: val, "x": None, "Net power (MW)": m["Net power, shaft (MW)"],
+            "Heat taken from the gas (MW)": m["Heat taken from the gas (MW)"],
+            "Gas stack temperature (C)": m["Gas stack temperature (C)"],
+            **{c: m[c] for c in EFF_COLS}, "HTR min dT (K)": m["HTR min dT (K)"], "LTR min dT (K)": m["LTR min dT (K)"],
+            **size_indicators(res, hs, m["x"]),
+            "Recuperator limit met": bool(violation(res) < 1e-6)}
+
+
+def plot_size(sc, xcol, xlabel, folder, fname, title, design, design_label, top_axis=None):
+    """Hardware size indicators against one parameter: CO2 flow and x, UA of the heat exchangers, cooler duty."""
+    fig, axes = plt.subplots(1, 3, figsize=(15.0, 4.4))
+    x = sc[xcol]
+    a, a2 = axes[0], axes[0].twinx()
+    a.plot(x, sc["CO2 mass flow (kg/s)"], color=BLUE, lw=2, marker="o", ms=5, label="CO2 mass flow (left)")
+    a2.plot(x, sc["x"], color=ORANGE, lw=1.8, ls="--", marker="s", ms=6, mfc="none", label="recompression x (right)")
+    a.set_ylabel("CO2 mass flow (kg/s)")
+    a2.set_ylabel("Recompression fraction x")
+    a.legend(handles=a.get_lines() + a2.get_lines(), frameon=False, fontsize=8, loc="best")
+    b = axes[1]
+    b.plot(x, sc["UA heater (MW/K)"], color=ORANGE, lw=1.8, marker="s", ms=5, mfc="none", label="gas heater")
+    b.plot(x, sc["UA HTR (MW/K)"], color=BLUE, lw=1.8, marker="o", ms=5, label="HTR")
+    b.plot(x, sc["UA LTR (MW/K)"], color=AQUA, lw=1.8, marker="^", ms=5, label="LTR")
+    b.plot(x, sc["UA total (MW/K)"], color="black", lw=1.6, ls="--", label="total")
+    b.set_ylabel("UA (MW/K)")
+    b.set_title("Heat exchanger size (UA)", fontsize=10)
+    b.legend(frameon=False, fontsize=8, loc="best")
+    c, c2 = axes[2], axes[2].twinx()
+    c.plot(x, sc["Cooler duty (MW)"], color=BLUE, lw=2, marker="o", ms=5, label="cooler duty (left)")
+    c2.plot(x, sc["Rejected heat per MW net (-)"], color=EXERGY_C, lw=1.8, ls="--", marker="d", ms=6, mfc="none",
+            label="rejected heat per MW of net power (right)")
+    c.set_ylabel("Cooler duty (MW)")
+    c2.set_ylabel("Rejected heat per MW net power (MW/MW)")
+    c.set_title("Heat rejection", fontsize=10)
+    c.legend(handles=c.get_lines() + c2.get_lines(), frameon=False, fontsize=8, loc="best")
+    for ax in (a, b, c):
+        ax.axvline(design, color=GREY, lw=1, ls="--")
+        ax.set_xlabel(xlabel)
+        ax.grid(True, color="#dddddd", lw=0.6)
+        ax.spines["top"].set_visible(False)
+        if top_axis is not None:
+            t = ax.secondary_xaxis("top", functions=top_axis[0])
+            t.set_xlabel(top_axis[1])
+    for ax in (a2, c2):
+        ax.spines["top"].set_visible(False)
+    fig.suptitle(f"{title}; dashed line = {design_label}", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(folder / fname, dpi=170)
+    plt.close(fig)
+
+
+def _print_row(label, r):
+    print(f"  {label}: x = {r['x']:.3f}, net power {r['Net power (MW)']:.2f} MW, heat taken "
+          f"{r['Heat taken from the gas (MW)']:.2f} MW, stack {r['Gas stack temperature (C)']:.0f} C, "
+          f"energy eff. {r[EFF_COLS[0]]:.1f} / {r[EFF_COLS[1]]:.1f} %, exergy eff. {r[EFF_COLS[2]]:.1f} / "
+          f"{r[EFF_COLS[3]]:.1f} %  (captured / available)"
+          + ("" if r["Recuperator limit met"] else "  [recuperator below 10 K]"), flush=True)
+    if "UA total (MW/K)" in r:
+        print(f"      size: CO2 {r['CO2 mass flow (kg/s)']:.1f} kg/s, UA heater {r['UA heater (MW/K)']:.3f} + HTR "
+              f"{r['UA HTR (MW/K)']:.3f} + LTR {r['UA LTR (MW/K)']:.3f} = {r['UA total (MW/K)']:.3f} MW/K, cooler "
+              f"{r['Cooler duty (MW)']:.2f} MW ({r['Rejected heat per MW net (-)']:.2f} per MW net), turbine "
+              f"{r['Turbine power (MW)']:.2f} MW, compressors {r['Main compressor power (MW)'] + r['Recompressor power (MW)']:.2f} MW; "
+              f"energy balance {r['Energy balance check (%)']:.3f} %", flush=True)
+
+
+def do_t7():
+    """Sweep T7 from 400 C up to the heater-pinch limit (gas inlet - pinch - 1 K, at most T7_CAP); x is re-optimised
+    for maximum net power at every T7. The module value T7 is restored at the end."""
+    folder = DIRS["simple"]
+    folder.mkdir(parents=True, exist_ok=True)
+    x_des = float(json.load(open(folder / "simple_optimum.json"))["z"][0])
+    t70 = globals()["T7"]
+    top = min(T7_CAP, TIN - K - DTP - 1.0)
+    grid = sorted(set([float(t) for t in np.arange(400.0, top, 25.0)] + [550.0, round(top, 1)]))
+    rows, prev = [], x_des
+    try:
+        for t7 in grid:
+            globals()["T7"] = t7 + K
+            z, fv = search(lambda z: objective("simple", [z[0]]), [0.0], [0.6], starts=[[prev], [x_des]],
+                           n_lhs=40, n_nm=2, maxfev=100)
+            m, res, hs = metrics("simple", [z[0]])
+            prev = float(z[0])
+            r = _sweep_row("T7 (C)", t7, m, res, hs)
+            r["x"] = prev
+            rows.append(r)
+            _print_row(f"T7 {t7:5.0f} C", r)
+            pd.DataFrame(rows).round(4).to_csv(folder / "simple_t7_sweep.csv", index=False, encoding="utf-8-sig")
+    finally:
+        globals()["T7"] = t70
+    sc = pd.DataFrame(rows)
+    plot_three(sc, "T7 (C)", "Turbine inlet temperature T7 (C)", folder, "simple_t7_sweep.png",
+               f"Simple recompression, effect of T7 (gas {TIN - K:.1f} C, {MG:.1f} kg/s, p_max {P_MAX / 1e6:.0f} MPa; "
+               f"x re-optimised at each T7)", T7 - K, f"design T7 = {T7 - K:.0f} C")
+    k = int(sc["Net power (MW)"].idxmax())
+    print(f"Highest net power: {sc.loc[k, 'Net power (MW)']:.2f} MW at T7 = {sc.loc[k, 'T7 (C)']:.0f} C "
+          f"(x = {sc.loc[k, 'x']:.3f}); at the top of the range: {sc['Net power (MW)'].iloc[-1]:.2f} MW")
+    plot_size(sc, "T7 (C)", "Turbine inlet temperature T7 (C)", folder, "simple_t7_size.png",
+              f"Simple recompression, hardware size against T7 (gas {TIN - K:.1f} C, p_max {P_MAX / 1e6:.0f} MPa; x re-optimised)",
+              T7 - K, f"design T7 = {T7 - K:.0f} C")
+    print(f"Saved in '{folder}': simple_t7_sweep.csv, simple_t7_sweep.png, simple_t7_size.png")
+
+
+def do_prx():
+    """Sweep the pressure ratio (maximum pressure = pr x p1) at the design T7; x is re-optimised for maximum net
+    power at every pressure ratio. Same three panels as the T7 sweep."""
+    folder = DIRS["simple"]
+    folder.mkdir(parents=True, exist_ok=True)
+    x_des = float(json.load(open(folder / "simple_optimum.json"))["z"][0])
+    prs = np.unique(np.round(np.concatenate([np.linspace(2.0, 30e6 / P1, 12), [PR_MAX]]), 4))
+    rows, prev = [], x_des
+    for pr in prs:
+        z, fv = search(lambda z: objective("simple", [z[0]], pr), [0.0], [0.6], starts=[[prev], [x_des]],
+                       n_lhs=40, n_nm=2, maxfev=100)
+        m, res, hs = metrics("simple", [z[0]], pr)
+        prev = float(z[0])
+        r = _sweep_row("pr", float(pr), m, res, hs)
+        r["x"] = prev
+        r["p_max (MPa)"] = pr * P1 / 1e6
+        rows.append(r)
+        _print_row(f"pr {pr:.3f} ({pr * P1 / 1e6:4.1f} MPa)", r)
+        pd.DataFrame(rows).round(4).to_csv(folder / "simple_pr_sweep.csv", index=False, encoding="utf-8-sig")
+    sc = pd.DataFrame(rows)
+    plot_three(sc, "pr", "Pressure ratio (maximum pressure = pr x p1)", folder, "simple_pr_sweep.png",
+               f"Simple recompression, effect of the pressure ratio (gas {TIN - K:.1f} C, {MG:.1f} kg/s, T7 {T7 - K:.0f} C; "
+               f"x re-optimised at each pressure ratio)", PR_MAX, f"design pr = {PR_MAX:.3f} ({P_MAX / 1e6:.0f} MPa)",
+               top_axis=((lambda r: r * P1 / 1e6, lambda p: p * 1e6 / P1), "Maximum pressure (MPa)"),
+               leg3=("center right", (0.99, 0.60)))
+    plot_size(sc, "pr", "Pressure ratio (maximum pressure = pr x p1)", folder, "simple_pr_size.png",
+              f"Simple recompression, hardware size against the pressure ratio (gas {TIN - K:.1f} C, T7 {T7 - K:.0f} C; x re-optimised)",
+              PR_MAX, f"design pr = {PR_MAX:.3f} ({P_MAX / 1e6:.0f} MPa)",
+              top_axis=((lambda r: r * P1 / 1e6, lambda p: p * 1e6 / P1), "Maximum pressure (MPa)"))
+    print(f"Saved in '{folder}': simple_pr_sweep.csv, simple_pr_sweep.png, simple_pr_size.png")
+
+
+def do_replot3():
+    """Redraw the T7 and pressure-ratio sweep figures from their saved CSV files (no new optimisation)."""
+    folder = DIRS["simple"]
+    sc = pd.read_csv(folder / "simple_t7_sweep.csv")
+    plot_three(sc, "T7 (C)", "Turbine inlet temperature T7 (C)", folder, "simple_t7_sweep.png",
+               f"Simple recompression, effect of T7 (gas {TIN - K:.1f} C, {MG:.1f} kg/s, p_max {P_MAX / 1e6:.0f} MPa; "
+               f"x re-optimised at each T7)", T7 - K, f"design T7 = {T7 - K:.0f} C")
+    sc = pd.read_csv(folder / "simple_pr_sweep.csv")
+    plot_three(sc, "pr", "Pressure ratio (maximum pressure = pr x p1)", folder, "simple_pr_sweep.png",
+               f"Simple recompression, effect of the pressure ratio (gas {TIN - K:.1f} C, {MG:.1f} kg/s, T7 {T7 - K:.0f} C; "
+               f"x re-optimised at each pressure ratio)", PR_MAX, f"design pr = {PR_MAX:.3f} ({P_MAX / 1e6:.0f} MPa)",
+               top_axis=((lambda r: r * P1 / 1e6, lambda p: p * 1e6 / P1), "Maximum pressure (MPa)"),
+               leg3=("center right", (0.99, 0.60)))
+    print(f"Saved in '{folder}': simple_t7_sweep.png, simple_pr_sweep.png")
+    for fn, xc, xl, out, ttl, des, dl, ta in (
+            ("simple_t7_sweep.csv", "T7 (C)", "Turbine inlet temperature T7 (C)", "simple_t7_size.png",
+             f"Simple recompression, hardware size against T7 (gas {TIN - K:.1f} C, p_max {P_MAX / 1e6:.0f} MPa; x re-optimised)",
+             T7 - K, f"design T7 = {T7 - K:.0f} C", None),
+            ("simple_pr_sweep.csv", "pr", "Pressure ratio (maximum pressure = pr x p1)", "simple_pr_size.png",
+             f"Simple recompression, hardware size against the pressure ratio (gas {TIN - K:.1f} C, T7 {T7 - K:.0f} C; x re-optimised)",
+             PR_MAX, f"design pr = {PR_MAX:.3f} ({P_MAX / 1e6:.0f} MPa)",
+             ((lambda r: r * P1 / 1e6, lambda p: p * 1e6 / P1), "Maximum pressure (MPa)"))):
+        d = pd.read_csv(folder / fn)
+        if "UA total (MW/K)" in d.columns:
+            plot_size(d, xc, xl, folder, out, ttl, des, dl, top_axis=ta)
+            print(f"Saved in '{folder}': {out}")
+        else:
+            print(f"  {fn} has no size columns yet: run the t7 / prx step again to add them")
+
+
+# ---- compressor inlet temperature T1 and pressure p1 ---------------------------------------------------------
+T1_GRID = [28.0, 30.0, 32.0, 34.0, 36.0, 38.0, 40.0, 42.0, 45.0]          # C
+P1_GRID = [7.5, 7.7, 7.9, 8.1, 8.3, 8.6, 9.0]                              # MPa, candidates for p1 (pr = P_MAX / p1)
+P1_SHOW = (7.7, 8.3)                                                        # the two p1 values drawn as separate curves
+BLACK = "black"
+
+
+def do_t1():
+    """Sweep the main compressor inlet temperature T1 at several compressor inlet pressures p1. The maximum pressure
+    stays at P_MAX, so pr = P_MAX / p1 changes with p1; x is re-optimised for maximum net power at every (T1, p1).
+    Besides the net power the file holds the density and cp at state 1, the margin to saturation (p1 - psat(T1) for
+    T1 below the critical temperature) and the main compressor work. The best p1 of each T1 is marked in the plot.
+    The module values T1K and P1 are restored at the end."""
+    folder = DIRS["simple"]
+    folder.mkdir(parents=True, exist_ok=True)
+    x_des = float(json.load(open(folder / "simple_optimum.json"))["z"][0])
+    t10, p10 = globals()["T1K"], globals()["P1"]
+    rows, prev = [], {p: x_des for p in P1_GRID}
+    try:
+        for t1 in T1_GRID:
+            globals()["T1K"] = t1 + K
+            for p1m in P1_GRID:
+                globals()["P1"] = p1m * 1e6
+                pr = P_MAX / globals()["P1"]
+                try:
+                    z, fv = search(lambda z: objective("simple", [z[0]], pr), [0.0], [0.6],
+                                   starts=[[prev[p1m]], [x_des]], n_lhs=40, n_nm=2, maxfev=100)
+                    if fv >= 5.0:
+                        raise ValueError("no feasible point")
+                    m, res, hs = metrics("simple", [z[0]], pr)
+                except Exception as e:
+                    print(f"  T1 {t1:4.1f} C, p1 {p1m:.1f} MPa: failed ({e})", flush=True)
+                    continue
+                prev[p1m] = float(z[0])
+                r = _sweep_row("T1 (C)", t1, m, res, hs)
+                st = res["states"]
+                r["x"], r["p1 (MPa)"], r["pr"] = prev[p1m], p1m, pr
+                r["Density at state 1 (kg/m3)"] = PropsSI("D", "T", t1 + K, "P", globals()["P1"], "CO2")
+                r["cp at state 1 (kJ/kg.K)"] = PropsSI("C", "T", t1 + K, "P", globals()["P1"], "CO2") / 1e3
+                r["Margin to saturation (MPa)"] = (globals()["P1"] - PropsSI("P", "T", t1 + K, "Q", 0, "CO2")) / 1e6 \
+                    if t1 + K < PropsSI("Tcrit", "CO2") else float("nan")
+                r["Main compressor work (kJ/kg)"] = (st[2]["h"] - st[1]["h"]) / 1e3
+                rows.append(r)
+                print(f"  T1 {t1:4.1f} C, p1 {p1m:.1f} MPa (pr {pr:.3f}): net power {r['Net power (MW)']:.3f} MW, x = {r['x']:.3f}, "
+                      f"density {r['Density at state 1 (kg/m3)']:.0f} kg/m3, main compressor {r['Main compressor power (MW)']:.2f} MW, "
+                      f"cooler {r['Cooler duty (MW)']:.2f} MW"
+                      + ("" if r["Recuperator limit met"] else "  [recuperator below 10 K]"), flush=True)
+                pd.DataFrame(rows).round(4).to_csv(folder / "simple_t1_sweep.csv", index=False, encoding="utf-8-sig")
+    finally:
+        globals()["T1K"], globals()["P1"] = t10, p10
+    sc = pd.DataFrame(rows)
+    plot_t1(sc, folder)
+    print_t1_summary(sc)
+
+
+def print_t1_summary(sc):
+    """Net power at each T1 for p1 = 7.7 and 8.3 MPa and for the best p1, relative to the design (32 C, 7.7 MPa)."""
+    ref = sc[(sc["T1 (C)"] == 32.0) & (sc["p1 (MPa)"] == 7.7)]
+    w0 = float(ref["Net power (MW)"].iloc[0]) if len(ref) else float("nan")
+    print(f"\nNet power (MW) against T1; design (32 C, 7.7 MPa) = {w0:.3f} MW")
+    print("  T1 (C)   " + "   ".join(f"p1 {p:.1f}" for p in P1_SHOW) + "   best p1 (MPa)")
+    for t1, g in sc.groupby("T1 (C)"):
+        cells = []
+        for p in P1_SHOW:
+            q = g[g["p1 (MPa)"] == p]
+            cells.append(f"{float(q['Net power (MW)'].iloc[0]):7.3f}" if len(q) else "    n/a")
+        b = g.loc[g["Net power (MW)"].idxmax()]
+        print(f"  {t1:5.1f}   " + "   ".join(cells) + f"   {b['Net power (MW)']:.3f} at {b['p1 (MPa)']:.1f}")
+
+
+def plot_t1(sc, folder):
+    """Four panels against T1: net power, density at state 1, main compressor power, best p1."""
+    fig, axes = plt.subplots(2, 2, figsize=(11.5, 8.0))
+    tc = PropsSI("Tcrit", "CO2") - K
+    cols = {P1_SHOW[0]: BLUE, P1_SHOW[1]: ORANGE}
+    best = sc.loc[sc.groupby("T1 (C)")["Net power (MW)"].idxmax()]
+
+    def lines(a, col, ylabel, with_best=False):
+        for p, c in cols.items():
+            d = sc[sc["p1 (MPa)"] == p]
+            a.plot(d["T1 (C)"], d[col], color=c, lw=2, marker="o", ms=5, label=f"p1 = {p:.1f} MPa")
+        if with_best:
+            a.plot(best["T1 (C)"], best[col], color=BLACK, lw=1.4, ls="--", label="best p1 at each T1")
+        a.axvline(tc, color=BLACK, lw=1.2, ls="--")
+        a.axvline(32.0, color=GREY, lw=1, ls=":")
+        a.set_ylabel(ylabel)
+        a.set_xlabel("Compressor inlet temperature T1 (C)")
+        a.grid(True, color="#dddddd", lw=0.6)
+        for sp in ("top", "right"):
+            a.spines[sp].set_visible(False)
+
+    lines(axes[0, 0], "Net power (MW)", "Net power, shaft (MW)", with_best=True)
+    axes[0, 0].legend(frameon=False, fontsize=8.5, loc="upper right")
+    axes[0, 0].set_title("Net power (x re-optimised)", fontsize=10)
+    lines(axes[0, 1], "Density at state 1 (kg/m3)", "Density at state 1 (kg/m3)")
+    axes[0, 1].set_title("Compressor inlet density", fontsize=10)
+    lines(axes[1, 0], "Main compressor power (MW)", "Main compressor power (MW)")
+    axes[1, 0].set_title("Main compressor power", fontsize=10)
+    a = axes[1, 1]
+    a.plot(best["T1 (C)"], best["p1 (MPa)"], color=BLACK, lw=1.4, ls="--", marker="o", ms=6, label="best p1 (net power)")
+    for p, c in cols.items():
+        a.axhline(p, color=c, lw=1, ls=":")
+    a.axvline(tc, color=BLACK, lw=1.2, ls="--")
+    a.axvline(32.0, color=GREY, lw=1, ls=":")
+    a.set_xlabel("Compressor inlet temperature T1 (C)")
+    a.set_ylabel("p1 giving the highest net power (MPa)")
+    a.set_title(f"Best p1 (candidates {P1_GRID[0]:.1f} to {P1_GRID[-1]:.1f} MPa)", fontsize=10)
+    a.grid(True, color="#dddddd", lw=0.6)
+    for sp in ("top", "right"):
+        a.spines[sp].set_visible(False)
+    a.legend(frameon=False, fontsize=8.5, loc="lower right")
+    fig.suptitle(f"Simple recompression, effect of the compressor inlet temperature (gas {TIN - K:.1f} C, T7 {T7 - K:.0f} C, "
+                 f"p_max {P_MAX / 1e6:.0f} MPa; black dashed = critical temperature {tc:.2f} C, grey dotted = T1 design 32 C)",
+                 fontsize=9)
+    fig.tight_layout()
+    fig.savefig(folder / "simple_t1_sweep.png", dpi=170)
+    plt.close(fig)
+    print(f"Saved in '{folder}': simple_t1_sweep.csv, simple_t1_sweep.png")
+
+
+def do_replot_t1():
+    folder = DIRS["simple"]
+    sc = pd.read_csv(folder / "simple_t1_sweep.csv")
+    plot_t1(sc, folder)
+    print_t1_summary(sc)
+
+
 STEPS = (sys.argv[sys.argv.index("--steps") + 1].split(",") if "--steps" in sys.argv
          else ["simple", "cascade", "split", "compare"])
 print(f"Fixed conditions: gas {TIN - K:.2f} C, {MG:.3f} kg/s; T7 {T7 - K:.0f} C; p1 {P1 / 1e6:.1f} MPa; "
       f"p_max {P_MAX / 1e6:.0f} MPa; heater pinch {DTP:g} K; stack >= {TMIN - K:.0f} C")
 for s in STEPS:
     {"simple": lambda: do_cycle("simple"), "cascade": lambda: do_cycle("cascade"),
-     "split": do_split, "compare": do_compare, "assumptions": do_assumptions, "states": do_states}[s]()
+     "split": do_split, "compare": do_compare, "assumptions": do_assumptions, "states": do_states, "ts": do_ts,
+     "replot": do_replot, "gas": do_gas, "t7": do_t7, "prx": do_prx, "replot3": do_replot3,
+     "t1": do_t1, "replot_t1": do_replot_t1}[s]()

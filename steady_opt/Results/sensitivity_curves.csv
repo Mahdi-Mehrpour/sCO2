@@ -1,0 +1,46 @@
+﻿Group,Parameter,Unit,Value,Net power (MW),Energy efficiency (%),Exergy efficiency (%),T1 (C),Constraint violated
+Cycle,Pressure ratio (p1 fixed; maximum pressure 20 to 30 MPa),-,2.5974,7.69604,25.83513,44.16353,32.0,False
+Cycle,Pressure ratio (p1 fixed; maximum pressure 20 to 30 MPa),-,2.75974,7.8646,26.48312,45.1308,32.0,False
+Cycle,Pressure ratio (p1 fixed; maximum pressure 20 to 30 MPa),-,2.92208,8.00795,26.87414,45.95342,32.0,False
+Cycle,Pressure ratio (p1 fixed; maximum pressure 20 to 30 MPa),-,3.08442,8.12965,27.33447,46.65178,32.0,False
+Cycle,Pressure ratio (p1 fixed; maximum pressure 20 to 30 MPa),-,3.24675,8.23305,27.60611,47.24515,32.0,False
+Cycle,Pressure ratio (p1 fixed; maximum pressure 20 to 30 MPa),-,3.40909,8.32042,27.8955,47.74654,32.0,False
+Cycle,Pressure ratio (p1 fixed; maximum pressure 20 to 30 MPa),-,3.57143,8.39378,28.35123,48.16749,32.0,False
+Cycle,Pressure ratio (p1 fixed; maximum pressure 20 to 30 MPa),-,3.73377,8.45561,28.35434,48.52232,32.0,False
+Cycle,Pressure ratio (p1 fixed; maximum pressure 20 to 30 MPa),-,3.8961,8.50671,28.51846,48.81555,32.0,False
+Cycle,Turbine inlet temperature T7,C,450.0,8.78989,29.46747,50.44059,32.0,False
+Cycle,Turbine inlet temperature T7,C,468.75,8.94604,29.99094,51.33663,32.0,False
+Cycle,Turbine inlet temperature T7,C,487.5,8.57018,28.79763,49.17976,32.0,False
+Cycle,Turbine inlet temperature T7,C,506.25,8.89912,30.88088,51.06737,32.0,True
+Cycle,Turbine inlet temperature T7,C,525.0,8.64746,29.02379,49.62322,32.0,False
+Cycle,Turbine inlet temperature T7,C,543.75,8.34258,29.50774,47.87373,32.0,False
+Cycle,Turbine inlet temperature T7,C,562.5,7.9957,26.81287,45.88316,32.0,False
+Cycle,Turbine inlet temperature T7,C,581.25,7.60537,25.49677,43.64326,32.0,False
+Cycle,Turbine inlet temperature T7,C,600.0,7.17566,24.7627,41.17735,32.0,False
+Heat source,Gas inlet temperature,C,600.0,5.40118,26.94087,38.41311,32.0,False
+Heat source,Gas inlet temperature,C,625.0,6.23273,27.19455,41.45934,32.0,False
+Heat source,Gas inlet temperature,C,650.0,7.06928,27.39319,44.11333,32.0,False
+Heat source,Gas inlet temperature,C,675.0,7.91071,27.55303,46.4357,32.0,False
+Heat source,Gas inlet temperature,C,700.0,8.75507,28.95763,48.46622,32.0,False
+Heat source,Gas inlet temperature,C,725.0,9.60298,31.11181,50.25169,32.0,False
+Heat source,Gas inlet temperature,C,750.0,10.45731,31.009,51.84198,32.0,False
+Heat source,Gas inlet temperature,C,775.0,11.31361,32.37153,53.24349,32.0,False
+Heat source,Gas inlet temperature,C,800.0,11.99481,32.60382,53.68936,32.0,False
+Heat source,Heater minimum temperature difference,K,10.0,8.55358,29.30892,49.08455,32.0,False
+Heat source,Heater minimum temperature difference,K,13.75,8.43393,28.29449,48.3979,32.0,False
+Heat source,Heater minimum temperature difference,K,17.5,8.31335,27.87577,47.70595,32.0,False
+Heat source,Heater minimum temperature difference,K,21.25,8.19267,27.59718,47.01343,32.0,False
+Heat source,Heater minimum temperature difference,K,25.0,8.07146,27.56989,46.31791,32.0,False
+Heat source,Heater minimum temperature difference,K,28.75,7.95015,27.54182,45.62173,32.0,False
+Heat source,Heater minimum temperature difference,K,32.5,7.82871,27.51294,44.9249,32.0,False
+Heat source,Heater minimum temperature difference,K,36.25,7.70717,27.48323,44.22744,32.0,False
+Heat source,Heater minimum temperature difference,K,40.0,7.58552,27.45262,43.52936,32.0,False
+Cooling,Design wet-bulb temperature,C,12.0,8.23305,27.60611,47.24515,32.0,False
+Cooling,Design wet-bulb temperature,C,13.75,8.23305,27.60611,47.24515,32.0,False
+Cooling,Design wet-bulb temperature,C,15.5,8.23305,27.60611,47.24515,32.0,False
+Cooling,Design wet-bulb temperature,C,17.25,8.23305,27.60611,47.24515,32.0,False
+Cooling,Design wet-bulb temperature,C,19.0,8.23305,27.60611,47.24515,32.0,False
+Cooling,Design wet-bulb temperature,C,20.75,8.23305,27.60611,47.24515,32.0,False
+Cooling,Design wet-bulb temperature,C,22.5,8.23305,27.60611,47.24515,32.0,False
+Cooling,Design wet-bulb temperature,C,24.25,7.39948,26.08288,42.46174,33.25,False
+Cooling,Design wet-bulb temperature,C,26.0,6.7633,23.5197,38.81104,35.0,False
