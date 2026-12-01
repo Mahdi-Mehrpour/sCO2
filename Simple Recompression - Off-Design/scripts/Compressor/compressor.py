@@ -11,15 +11,39 @@ The design point fixes the hardware: phi_des = 0.02971 gives psi_des = 0.4588, s
 flow fixes D; the design speed follows from U and D. The speed N is an input of the operating point, so a constant-speed
 shaft and a variable-speed drive are the same model with a different N.
 The recompressor is two such stages in series on one shaft (same speed, different diameters). Shaft power only: motor,
-variable-speed-drive and bearing losses are not included."""
+variable-speed-drive and bearing losses are not included.
+
+Operating limits (flags returned by map_point / operate):
+  surge       phi below the peak of the pressure characteristic at that speed (d psi / d phi = 0, about 0.75 phi_des):
+              left of the peak the characteristic rises with flow, the classic unstable side. More conservative than the
+              Sandia limit phi* < 0.02 (kept as 'surge_sandia'), which lies left of the peak.
+  surge_margin  phi / phi_peak - 1 (flow margin at constant speed); 'low_margin' when it is below SURGE_MARGIN (10 %).
+  choke       phi above the flow where eta / eta_des falls to CHOKE_ETA_RATIO (0.85), about 1.37 phi_des. A practical
+              high-flow limit: the polynomials run on to psi* = 0 (phi* about 0.05), but a real stage chokes earlier.
+  overload    psi* <= 0 (end of the map). The result is not physical: valid = False, head 0, efficiency clamped.
+  outside     speed ratio outside the range of the data (0.6 to 1.2).
+  valid       False for overload or an efficiency below ETA_MIN; such points must not be used.
+Inlet (impeller eye) check: the static pressure in the eye, from the axial velocity with an assumed eye geometry, and the
+local minimum on the blade suction side (blade loading coefficient LAMBDA_W on the relative velocity at the eye tip), are
+compared with the critical pressure. Below it, the isentrope from the inlet state is tested for the two-phase region:
+'two_phase_risk'. The eye geometry is an assumption (EYE_RATIO, HUB_RATIO): it is not part of the Sandia map."""
+from functools import lru_cache
+
 import numpy as np
 from CoolProp.CoolProp import PropsSI
-from scipy.optimize import brentq
+from scipy.optimize import brentq, minimize_scalar
 
 FLUID = "CO2"
 PHI_DES = 0.02971                       # design flow coefficient (efficiency maximum of the Sandia map)
-PHI_SURGE = 0.02                        # surge limit on phi*
+PHI_SURGE = 0.02                        # Sandia surge limit on phi* (Dyreby; less conservative than the peak of psi)
 N_RANGE = (0.6, 1.2)                    # speed ratios N / N_des covered by the Sandia data
+SURGE_MARGIN = 0.10                     # required flow margin to the surge line (fraction)
+CHOKE_ETA_RATIO = 0.85                  # practical high-flow limit: eta / eta_des falls to this value
+ETA_MIN = 0.05                          # efficiency floor: points below it are not valid
+EYE_RATIO = 0.55                        # impeller eye (inducer tip) diameter / rotor diameter   (assumption)
+HUB_RATIO = 0.30                        # hub diameter / eye diameter                            (assumption)
+LAMBDA_W = 0.15                         # blade loading coefficient for the suction-side pressure dip, on 1/2 rho W^2
+P_CRIT = PropsSI("Pcrit", FLUID)
 
 
 def state_Tp(T, p):
@@ -43,16 +67,77 @@ def eta_star(f):
 PSI_DES = float(psi_star(PHI_DES))
 
 
-def map_point(phi, r):
-    """Head coefficient psi and efficiency ratio eta / eta_des for the flow coefficient phi and the speed ratio r = N / N_des.
-    Also returns phi* and the flags: surge (phi* < 0.02), overload (psi* <= 0, flow beyond the end of the map) and
-    outside (speed ratio outside the range of the data)."""
+def _psi(phi, r):
     fs = phi * r ** 0.2
-    ps, es = psi_star(fs), eta_star(fs)
+    return psi_star(fs) / (1.0 / r) ** ((20.0 * fs) ** 3)
+
+
+def _eta_ratio(phi, r):
+    fs = phi * r ** 0.2
+    return 1.47528 * eta_star(fs) / (1.0 / r) ** ((20.0 * fs) ** 5)
+
+
+@lru_cache(maxsize=4096)
+def _limits_cached(r6):
+    r = r6 / 1e6
+    peak = minimize_scalar(lambda p: -_psi(p, r), bounds=(0.010, 0.040), method="bounded", options={"xatol": 1e-9}).x
+    try:
+        choke = brentq(lambda p: _eta_ratio(p, r) - CHOKE_ETA_RATIO, PHI_DES, 0.06, xtol=1e-10)
+    except ValueError:
+        choke = 0.05
+    return float(peak), float(choke)
+
+
+def phi_limits(r):
+    """(phi at the peak of psi = surge line, phi at the practical choke limit) for the speed ratio r. Both are flow
+    coefficients phi (not phi*); they vary little with speed (peak 0.0221-0.0231, choke about 0.0408 for r = 0.6-1.2)."""
+    return _limits_cached(int(round(r * 1e6)))
+
+
+def map_point(phi, r):
+    """Head coefficient psi and efficiency ratio eta / eta_des for the flow coefficient phi and the speed ratio r = N / N_des,
+    with phi*, the surge line and margin, and the flags (see the module docstring)."""
+    fs = phi * r ** 0.2
+    ps = psi_star(fs)
     psi = ps / (1.0 / r) ** ((20.0 * fs) ** 3)
-    er = 1.47528 * es / (1.0 / r) ** ((20.0 * fs) ** 5)
-    return {"psi": float(psi), "eta_ratio": float(er), "phi_star": float(fs), "surge": bool(fs < PHI_SURGE),
-            "overload": bool(ps <= 0.0), "outside": bool(r < N_RANGE[0] or r > N_RANGE[1])}
+    er = 1.47528 * eta_star(fs) / (1.0 / r) ** ((20.0 * fs) ** 5)
+    phi_pk, phi_ch = phi_limits(r)
+    sm = phi / phi_pk - 1.0
+    return {"psi": float(psi), "eta_ratio": float(er), "phi_star": float(fs), "phi_surge": phi_pk, "phi_choke": phi_ch,
+            "surge_margin": float(sm), "surge": bool(phi < phi_pk), "low_margin": bool(sm < SURGE_MARGIN),
+            "surge_sandia": bool(fs < PHI_SURGE), "choke": bool(phi > phi_ch), "overload": bool(ps <= 0.0),
+            "outside": bool(r < N_RANGE[0] or r > N_RANGE[1])}
+
+
+def eye_check(st_in, m, D, U, eye_ratio=EYE_RATIO, hub_ratio=HUB_RATIO, lam_w=LAMBDA_W):
+    """Static pressure in the impeller eye and on the blade suction side, for the inlet state (total), mass flow, rotor
+    diameter D and tip speed U. Isentropic acceleration from the inlet state. Returns pressures, velocities and the flag
+    two_phase_risk (local static pressure below the critical pressure with the isentrope inside the two-phase region)."""
+    D_eye = eye_ratio * D
+    A_eye = np.pi / 4.0 * D_eye ** 2 * (1.0 - hub_ratio ** 2)
+    c = m / (st_in["rho"] * A_eye)                                    # axial velocity in the eye (no pre-swirl)
+    U_eye = U * eye_ratio
+    W = np.hypot(c, U_eye)                                            # relative velocity at the eye tip
+
+    def p_static(dh):
+        try:
+            return PropsSI("P", "H", st_in["h"] - dh, "S", st_in["s"], FLUID)
+        except ValueError:
+            return np.nan
+    p_eye = p_static(0.5 * c ** 2)
+    rho_eye = PropsSI("D", "H", st_in["h"] - 0.5 * c ** 2, "S", st_in["s"], FLUID) if np.isfinite(p_eye) else st_in["rho"]
+    p_min = p_eye - lam_w * 0.5 * rho_eye * W ** 2
+    risk = False
+    if not np.isfinite(p_min):                                        # property call failed near the dome: treat as a risk
+        risk = True
+    elif p_min < P_CRIT:
+        try:
+            q = PropsSI("Q", "P", max(p_min, 1e5), "S", st_in["s"], FLUID)
+            risk = bool(0.0 <= q <= 1.0)
+        except ValueError:
+            risk = True
+    return {"c_eye": float(c), "W_eye": float(W), "p_eye": float(p_eye), "p_min": float(p_min),
+            "margin_p_eye": float(p_eye - P_CRIT), "margin_p_min": float(p_min - P_CRIT), "two_phase_risk": risk}
 
 
 class CompressorStage:
@@ -73,26 +158,35 @@ class CompressorStage:
     def U_des(self):
         return 0.5 * self.D * self.N_des * 2.0 * np.pi / 60.0
 
-    def operate(self, st_in, m, N):
+    def operate(self, st_in, m, N, eye=True):
         """Operating point for the inlet state st_in (dict with h, p, s, rho), mass flow m (kg/s) and speed N (rpm):
-        flow and head coefficients, efficiency, outlet pressure, work, outlet state and the map flags."""
+        flow and head coefficients, efficiency, outlet pressure, work, outlet state, the map flags and (eye=True) the
+        impeller-eye check. Points with valid = False (overload, efficiency below ETA_MIN) carry a zero head and a clamped
+        efficiency so that solvers get finite numbers; they must not be used as results."""
         r = N / self.N_des
         U = 0.5 * self.D * N * 2.0 * np.pi / 60.0
         phi = m / (st_in["rho"] * U * self.D ** 2)
         mp = map_point(phi, r)
-        eta = self.eta_des * mp["eta_ratio"]
-        dh_s = max(mp["psi"], 0.0) * U ** 2
-        p_out = PropsSI("P", "H", st_in["h"] + dh_s, "S", st_in["s"], FLUID)
+        eta_raw = self.eta_des * mp["eta_ratio"]
+        valid = (not mp["overload"]) and eta_raw >= ETA_MIN
+        eta = max(eta_raw, ETA_MIN)
+        dh_s = max(mp["psi"], 0.0) * U ** 2 if valid else 0.0
+        p_out = PropsSI("P", "H", st_in["h"] + dh_s, "S", st_in["s"], FLUID) if dh_s > 0.0 else st_in["p"]
         w = dh_s / eta
         out = state_hp(st_in["h"] + w, p_out)
-        return {"phi": phi, "psi": mp["psi"], "phi_star": mp["phi_star"], "eta": eta, "U": U, "dh_s": dh_s, "w": w,
-                "power": m * w, "p_out": p_out, "T_out": out["T"], "h_out": out["h"], "state_out": out,
-                "surge": mp["surge"], "overload": mp["overload"], "outside": mp["outside"], "N": N, "N_ratio": r}
+        res = {"phi": phi, "psi": mp["psi"], "phi_star": mp["phi_star"], "eta": eta, "eta_raw": eta_raw, "U": U,
+               "dh_s": dh_s, "w": w, "power": m * w, "p_out": p_out, "T_out": out["T"], "h_out": out["h"], "state_out": out,
+               "surge": mp["surge"], "surge_margin": mp["surge_margin"], "low_margin": mp["low_margin"],
+               "surge_sandia": mp["surge_sandia"], "choke": mp["choke"], "overload": mp["overload"], "outside": mp["outside"],
+               "valid": valid, "N": N, "N_ratio": r}
+        if eye:
+            res.update(eye_check(st_in, m, self.D, U))
+        return res
 
     def speed_for(self, st_in, m, p_out, r_lo=0.4, r_hi=1.5):
         """Speed (rpm) at which the stage delivers the outlet pressure p_out for the inlet state and mass flow m. The outlet
         pressure rises with speed, so the root is found by bisection; the map flags of the result say whether it is usable."""
-        f = lambda N: self.operate(st_in, m, N)["p_out"] - p_out
+        f = lambda N: self.operate(st_in, m, N, eye=False)["p_out"] - p_out
         a, b = r_lo * self.N_des, r_hi * self.N_des
         if f(a) > 0.0 or f(b) < 0.0:
             raise ValueError("outlet pressure not reachable within the speed range searched")
@@ -131,16 +225,33 @@ class Recompressor:
         self.stages = [CompressorStage(D1, N_des, eta_s), CompressorStage(D2, N_des, eta_s)]
         self.N_des, self.eta_stage, self.p_mid_des = N_des, eta_s, p_mid
 
-    def operate(self, st_in, m, N):
-        a = self.stages[0].operate(st_in, m, N)
-        b = self.stages[1].operate(a["state_out"], m, N)
-        return {"p_mid": a["p_out"], "p_out": b["p_out"], "T_out": b["T_out"], "h_out": b["h_out"], "state_out": b["state_out"],
-                "w": a["w"] + b["w"], "power": a["power"] + b["power"], "eta": (a["dh_s"] + b["dh_s"]) / max(a["w"] + b["w"], 1e-9),
-                "phi": (a["phi"], b["phi"]), "surge": a["surge"] or b["surge"], "overload": a["overload"] or b["overload"],
-                "outside": a["outside"] or b["outside"], "N": N, "N_ratio": N / self.N_des, "stage": (a, b)}
+    def operate(self, st_in, m, N, eye=True):
+        """Both stages in series. 'eta' is the overall isentropic efficiency, (h_s(p_out, s_in) - h_in) / w, the definition of
+        the cycle model; 'eta_stage_sum' is the old (sum of stage heads) / work, which exceeds it because of reheat.
+        Surge margin and flags: the worse of the two stages; the eye check applies to stage 1 (the inlet)."""
+        a = self.stages[0].operate(st_in, m, N, eye=eye)
+        b = self.stages[1].operate(a["state_out"], m, N, eye=False)
+        w = a["w"] + b["w"]
+        valid = a["valid"] and b["valid"]
+        if valid and w > 0.0:
+            dh_s_tot = PropsSI("H", "P", b["p_out"], "S", st_in["s"], FLUID) - st_in["h"]
+            eta = dh_s_tot / w
+        else:
+            dh_s_tot, eta = 0.0, ETA_MIN
+        out = {"p_mid": a["p_out"], "p_out": b["p_out"], "T_out": b["T_out"], "h_out": b["h_out"], "state_out": b["state_out"],
+               "w": w, "power": a["power"] + b["power"], "eta": eta, "dh_s": dh_s_tot,
+               "eta_stage_sum": (a["dh_s"] + b["dh_s"]) / max(w, 1e-9), "phi": (a["phi"], b["phi"]),
+               "surge": a["surge"] or b["surge"], "surge_margin": min(a["surge_margin"], b["surge_margin"]),
+               "low_margin": a["low_margin"] or b["low_margin"], "surge_sandia": a["surge_sandia"] or b["surge_sandia"],
+               "choke": a["choke"] or b["choke"], "overload": a["overload"] or b["overload"],
+               "outside": a["outside"] or b["outside"], "valid": valid, "N": N, "N_ratio": N / self.N_des, "stage": (a, b)}
+        for k in ("c_eye", "W_eye", "p_eye", "p_min", "margin_p_eye", "margin_p_min", "two_phase_risk"):
+            if k in a:
+                out[k] = a[k]
+        return out
 
     def speed_for(self, st_in, m, p_out, r_lo=0.4, r_hi=1.5):
-        f = lambda N: self.operate(st_in, m, N)["p_out"] - p_out
+        f = lambda N: self.operate(st_in, m, N, eye=False)["p_out"] - p_out
         a, b = r_lo * self.N_des, r_hi * self.N_des
         if f(a) > 0.0 or f(b) < 0.0:
             raise ValueError("outlet pressure not reachable within the speed range searched")
