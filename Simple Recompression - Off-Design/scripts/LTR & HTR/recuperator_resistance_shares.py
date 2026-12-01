@@ -12,9 +12,12 @@ Default model: Ngo, Kato, Nikitin & Ishizuka (2007), Exp. Therm. Fluid Sci. 32, 
   Ngo measured a zigzag-FIN microchannel exchanger (Dh 1.09 mm); here it is applied to the continuous semicircular zigzag channels
   of a Heatric PCHE, whose geometry is Nikitin, Kato & Ngo (2006), Int. J. Refrig. 29, 807-814, hot side (d 1.9 mm, plate 1.63 mm,
   pitch 4.5 mm, 32.5 deg), Dh = 1.16 mm. Nikitin's own correlations cover only Re 2800-12100 and have no Pr term.
+  Below Re 3500 (only reached off-design, LTR cold side): de la Torre, Francois & Lin (2021) zigzag correlations
+  (angle-dependent, Re 550-3200): their Re-dependence, anchored to Ngo at Re 3500 (see recuperator.zigzag_nu_f).
 Alternative (--correlation gnielinski): straight channels, laminar Nu = 4.089 below Re 2300.
 
-Off-design use, per segment and side:  h/h_des = (m/m_des)^a (mu_des/mu)^a (k/k_des) (Pr/Pr_des)^b   (a = 0.629, b = 0.317)
+Off-design use, per segment and side:  h/h_des = [Nu(Re, Pr) / Nu_des] (k/k_des), Re = Re_des (m/m_des)(mu_des/mu)
+    (in the Ngo range this is (m/m_des)^a (mu_des/mu)^a (k/k_des) (Pr/Pr_des)^b, a = 0.629, b = 0.317)
     1/UA_i = (1/UA_i,des) [ f_hot (h_des/h)_hot + f_cold (h_des/h)_cold + f_wall ]
 
 Output: tables/HTR_resistance_shares[_<tag>].csv and tables/LTR_resistance_shares[_<tag>].csv (one row per segment).
@@ -33,6 +36,7 @@ import pandas as pd
 import CoolProp.CoolProp as CP
 
 import design_point as dp
+from recuperator import zigzag_nu_f                     # same correlation as the off-design model
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--correlation", default="ngo_zigzag", choices=["ngo_zigzag", "gnielinski"])
@@ -65,8 +69,7 @@ def h_and_f(G, pr):
     Re = G * Dh / pr["mu"]
     Pr = pr["cp"] * pr["mu"] / pr["k"]
     if CORR == "ngo_zigzag":
-        Nu = ref["Nu_c"] * Re ** ref["Nu_a"] * Pr ** ref["Nu_b"]
-        f = ref["f_c"] * Re ** ref["f_d"]
+        Nu, f, _ = zigzag_nu_f(Re, Pr, ref)              # Ngo; de la Torre below Re 3500 (recuperator.py)
         re_ok, pr_ok = ref["Re_min"] <= Re <= ref["Re_max"], ref["Pr_min"] <= Pr <= ref["Pr_max"]
     else:
         if Re < 2300:

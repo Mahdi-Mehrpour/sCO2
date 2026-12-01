@@ -1,8 +1,8 @@
 parameter,value,unit,description,source
 d_ch,1.9e-3,m,semicircular channel diameter (hot side),Nikitin Kato & Ngo (2006) Int. J. Refrig. 29 807-814 Table 1
 t_plate,1.63e-3,m,plate thickness,Nikitin et al. (2006)
-pitch_long,4.5e-3,m,zigzag pitch (hot side; used only for the core length),Nikitin et al. (2006)
-zz_angle_deg,32.5,deg,zigzag angle from the axis (bend 115 deg; used only to convert channel length to core length),Nikitin et al. (2006)
+pitch_long,4.5e-3,m,zigzag leg length lZ (axial length of one straight leg; core length and de la Torre lZ/Dh),Nikitin et al. (2006)
+zz_angle_deg,32.5,deg,zigzag angle from the axis (bend 115 deg; core length and de la Torre correlations),Nikitin et al. (2006)
 k_wall,18.0,W/m.K,plate conductivity (SS316L at 100-450 C),assumption
 G_hot,300.0,kg/m2.s,design mass flux on the hot (low-pressure) side; sets the number of channels,assumption
 Nu_c,0.1696,-,Nu = c Re^a Pr^b (zigzag),Ngo et al. (2007) Exp. Therm. Fluid Sci. 32 560-570 Eq. 29
@@ -15,3 +15,10 @@ Re_min,3500,-,lower Re limit of the correlation,Ngo et al. (2007) Eq. 29 and 31
 Re_max,22000,-,upper Re limit of the correlation,Ngo et al. (2007) Eq. 29 and 31
 Pr_min,0.75,-,lower Pr limit of the correlation,Ngo et al. (2007) Eq. 29
 Pr_max,2.2,-,upper Pr limit of the correlation,Ngo et al. (2007) Eq. 29
+low_Re_model,1,-,below Re_min: 1 = de la Torre et al. (2021) Re-dependence anchored to Ngo at Re_min (default) / 0 = Ngo extrapolated (bracket),choice
+Re_lam,2200,-,switch between the de la Torre laminar (Eqs. 25 and 27; from Re 550) and turbulent (Eqs. 26 and 28; to Re 3200 used to 3500) shapes,de la Torre et al. (2021) Int. J. Therm. Sci. 160 106645
+R_bend,0.0,m,zigzag bend radius (sharp bends; Nikitin et al. 2006 Fig. 3),Nikitin et al. (2006)
+lz_Dh_min,9.70,-,lower limit of lZ/Dh in the de la Torre correlations (the Nikitin channel has 3.9: clamped; Nu effect 4-14 %),de la Torre et al. (2021)
+lz_Dh_max,19.39,-,upper limit of lZ/Dh in the de la Torre correlations,de la Torre et al. (2021)
+lam_Pr_ref,0.66,-,Prandtl number of the de la Torre helium data,de la Torre et al. (2021)
+lam_Pr_exp,0.58,-,Pr exponent applied to the Re term of the de la Torre Nu: Nu = C1 Re (Pr/0.66)^0.58 + C2,Kim & No (2011) via de la Torre Table A1 (0.66 < Pr < 13.41)

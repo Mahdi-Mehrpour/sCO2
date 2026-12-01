@@ -137,19 +137,88 @@ def _lmtd(a, b):
     return a if abs(a - b) < 1e-9 * max(a, b) else (b - a) / np.log(b / a)
 
 
+_LOWRE_DEFAULTS = {"low_Re_model": 1.0, "Re_lam": 2200.0, "lam_Pr_ref": 0.66, "lam_Pr_exp": 0.58,
+                   "R_bend": 0.0, "lz_Dh_min": 9.70, "lz_Dh_max": 19.39}
+
+
+def _dlt_geometry(ref):
+    """Zigzag angle (rad), lZ/Dh and R/Dh for the de la Torre correlations. lZ = axial length of one straight leg
+    (pitch_long, Nikitin Fig. 3: 4.50 mm); lZ/Dh is clamped to the correlation range 9.70-19.39 (Heatric/Nikitin: 3.9)."""
+    g = lambda k: float(ref[k]) if k in ref.index else _LOWRE_DEFAULTS[k]
+    d = float(ref["d_ch"])
+    Dh = np.pi * d / (np.pi + 2.0)                           # semicircular channel
+    alpha = np.radians(float(ref["zz_angle_deg"]))
+    lz = min(max(float(ref["pitch_long"]) / Dh, g("lz_Dh_min")), g("lz_Dh_max"))
+    return alpha, lz, g("R_bend") / Dh
+
+
+def _dlt_raw(Re, Pr, ref):
+    """de la Torre, Francois & Lin (2021) Int. J. Therm. Sci. 160, 106645: (Nu, apparent Fanning f) of a zigzag channel.
+    Laminar Eqs. (25), (27) up to Re_lam = 2200, Eqs. (26), (28) above (fitted to Re 3200, used here up to 3500).
+        (25) Nu = 5.54 + 2.2655e-6 a^0.2263 (50.954 - lZ/Dh)(47.234 - R/Dh) Re - 0.3119 / (a + 0.06419)
+        (27) f Re = 0.01731 (a + 0.3185) / 1.0321^((0.6343 lZ/Dh - 8.414)^2) (0.5908 + 1/(R/Dh + 1.2849)) Re
+                    + 0.72425 (29.525 - a^-0.9007)
+        (26) Nu = 6.63e-6 (a + 2.9223)(170.627 - lZ/Dh) Re + 0.13046 a^0.1893 (49.097 - R/Dh)
+        (28) f = 2.4169e-8 (a^2 - 1.36 a - 0.5939)(92.513 - lZ/Dh) Re
+                 + 1.5267e-5 (a^2 - 2.314 a - 1.406)((lZ/Dh)^2 - 26.902 lZ/Dh - 42.563)(3.043 + 1/(R/Dh + 0.9821))
+    a in rad (5-45 deg), 9.70 <= lZ/Dh <= 19.39, 0 <= R/Dh <= 6.31, helium Pr = 0.66: the Re term of Nu is scaled by
+    (Pr / 0.66)^0.58 (Kim & No, 0.66 < Pr < 13.4; de la Torre Table A1). f: Delta p = 4 f (L_R / Dh) rho u^2 / 2, L_R = path length."""
+    g = lambda k: float(ref[k]) if k in ref.index else _LOWRE_DEFAULTS[k]
+    a, lz, r = _dlt_geometry(ref)
+    prc = (Pr / g("lam_Pr_ref")) ** g("lam_Pr_exp")
+    if Re <= g("Re_lam"):
+        nu = 5.54 + 2.2655e-6 * a ** 0.2263 * (50.954 - lz) * (47.234 - r) * Re * prc - 0.3119 / (a + 0.06419)
+        fRe = (0.01731 * (a + 0.3185) / 1.0321 ** ((0.6343 * lz - 8.414) ** 2) * (0.5908 + 1.0 / (r + 1.2849)) * Re
+               + 0.72425 * (29.525 - a ** -0.9007))
+        return nu, fRe / Re
+    nu = 6.63e-6 * (a + 2.9223) * (170.627 - lz) * Re * prc + 0.13046 * a ** 0.1893 * (49.097 - r)
+    f = (2.4169e-8 * (a * a - 1.36 * a - 0.5939) * (92.513 - lz) * Re
+         + 1.5267e-5 * (a * a - 2.314 * a - 1.406) * (lz * lz - 26.902 * lz - 42.563) * (3.043 + 1.0 / (r + 0.9821)))
+    return nu, f
+
+
+def zigzag_nu_f(Re, Pr, ref):
+    """Nusselt number and FANNING friction factor of a semicircular zigzag PCHE channel, and the branch used.
+
+    Re >= Re_min (3500): Ngo et al. (2007)  Nu = 0.1696 Re^0.629 Pr^0.317,  f = 0.1924 Re^-0.091  (CO2 data).
+    Re < Re_min, low_Re_model = 1 (default): shape of de la Torre et al. (2021), level anchored to Ngo at Re_min:
+        Nu = Nu_dlT(Re, Pr) * Nu_Ngo(Re_min, Pr) / Nu_dlT(Re_min, Pr),   f likewise.
+      The off-design model uses only Nu / Nu_des and f / f_des, so the absolute level drops out; anchoring removes the
+      jump at Re_min (de la Torre's level is 20-35 % below Ngo in Nu and about 3.7 times below in f: Ngo's channel has
+      sharper 52 deg bends and Ngo's f is referred to the core length, de la Torre's to the path length).
+    low_Re_model = 0: Ngo extrapolated below Re_min (bracket).
+    regime: 0 = Ngo, 1 = de la Torre shape above Re_lam (2200), 2 = de la Torre laminar shape."""
+    g = lambda k: float(ref[k]) if k in ref.index else _LOWRE_DEFAULTS[k]
+    Re = max(float(Re), 1.0)
+    re_lo = float(ref["Re_min"])
+    ngo = lambda R_: (float(ref["Nu_c"]) * R_ ** float(ref["Nu_a"]) * Pr ** float(ref["Nu_b"]), float(ref["f_c"]) * R_ ** float(ref["f_d"]))
+    regime = 0 if Re >= re_lo else (2 if Re <= g("Re_lam") else 1)
+    if regime == 0 or g("low_Re_model") == 0:
+        nu, f = ngo(Re)
+        return nu, f, regime
+    nu, f = _dlt_raw(Re, Pr, ref)
+    nu0, f0 = _dlt_raw(re_lo, Pr, ref)
+    nn, fn = ngo(re_lo)
+    return nu * nn / nu0, f * fn / f0, regime
+
+
 class SegmentedRecuperator:
     def __init__(self, shares, design, hot_out_des, cold_out_des, ref, table):
         """shares: DataFrame of <name>_resistance_shares.csv; design: design_point.recuperator_design()[name]; hot_out_des,
         cold_out_des: design outlet states (h, p); ref: reference-data Series (a = Nu_a, b = Nu_b, f_d, limits); table: CO2Table.
         Per segment (i = 0 is the cold end: hot outlet, cold inlet):  1/UA_i = (1/UA_i,des) [ f_hot R_hot + f_cold R_cold + f_wall ]
-        with R = h_des / h and h / h_des = (Re / Re_des)^a (Pr / Pr_des)^b (k / k_des), Re / Re_des = (m / m_des)(mu_des / mu);
-        local properties are taken at the cold-end boundary of the segment on each side, design values at the same place.
-        Every segment obeys Q = UA_i LMTD_i (exact counterflow, equal-duty segments of the design are not assumed off-design:
-        the duty of each segment is solved). Pressure drop per segment: dp = dp_des (rho_des/rho) (m/m_des)^(2+f_d) (mu/mu_des)^(-f_d)."""
-        self.tab, self.N = table, len(shares)
+        with R = h_des / h and h / h_des = [Nu(Re, Pr) / Nu(Re_des, Pr_des)] (k / k_des), Re = Re_des (m / m_des)(mu_des / mu);
+        Nu from zigzag_nu_f (Ngo above Re 3500, de la Torre et al. 2021 below). In the Ngo range this is exactly
+        (Re / Re_des)^a (Pr / Pr_des)^b. Local properties are taken at the cold-end boundary of the segment on each side, design
+        values at the same place. Every segment obeys Q = UA_i LMTD_i (exact counterflow; the duty of each segment is solved).
+        Pressure drop: the design drop of each side is split between the segments in proportion to f L G^2 / rho (segment length
+        and density from the shares table); off-design  dp_i = dp_i,des (f / f_des) (rho_des / rho) (m / m_des)^2."""
+        self.tab, self.N, self.ref = table, len(shares), ref
         self.a, self.b, self.fd = float(ref["Nu_a"]), float(ref["Nu_b"]), float(ref["f_d"])
         self.Re_lim, self.Pr_lim = (float(ref["Re_min"]), float(ref["Re_max"])), (float(ref["Pr_min"]), float(ref["Pr_max"]))
         s = shares
+        self._Re_des_h = s["Re_hot"].to_numpy(float)
+        self._Re_des_c = s["Re_cold"].to_numpy(float)
         self.UA_des = s["UA_i (W/K)"].to_numpy(float)
         self.fh, self.fc, self.fw = (s["f_hot"].to_numpy(float), s["f_cold"].to_numpy(float), s["f_wall"].to_numpy(float))
         self.Q_des = float(s["Q_i (W)"].sum())
@@ -162,16 +231,31 @@ class SegmentedRecuperator:
         p_c = ci["p"] + f * (cold_out_des["p"] - ci["p"])
         self.hot_des = [table.props(h_h[i], p_h[i]) for i in range(self.N)]
         self.cold_des = [table.props(h_c[i], p_c[i]) for i in range(self.N)]
-        self.dp_h_des = (hi["p"] - hot_out_des["p"]) / self.N
-        self.dp_c_des = (ci["p"] - cold_out_des["p"]) / self.N
+        # design Nu and f of every segment side (boundary properties, design Re from the table)
+        Pr_of = lambda d: d["cp"] * d["mu"] / d["k"]
+        self._nu_des_h = np.array([zigzag_nu_f(self._Re_des_h[i], Pr_of(self.hot_des[i]), ref)[0] for i in range(self.N)])
+        self._nu_des_c = np.array([zigzag_nu_f(self._Re_des_c[i], Pr_of(self.cold_des[i]), ref)[0] for i in range(self.N)])
+        self._f_des_h = np.array([zigzag_nu_f(self._Re_des_h[i], 1.0, ref)[1] for i in range(self.N)])
+        self._f_des_c = np.array([zigzag_nu_f(self._Re_des_c[i], 1.0, ref)[1] for i in range(self.N)])
+        # design pressure drop split by f L G^2 / rho (equal split if the table has no segment lengths)
+        dp_h_tot, dp_c_tot = hi["p"] - hot_out_des["p"], ci["p"] - cold_out_des["p"]
+        if {"L_seg (m)", "rho_hot", "rho_cold"} <= set(s.columns):
+            L = s["L_seg (m)"].to_numpy(float)
+            wh = self._f_des_h * L / s["rho_hot"].to_numpy(float)
+            wc = self._f_des_c * L / s["rho_cold"].to_numpy(float)
+            self.dp_h_des, self.dp_c_des = dp_h_tot * wh / wh.sum(), dp_c_tot * wc / wc.sum()
+        else:
+            self.dp_h_des, self.dp_c_des = np.full(self.N, dp_h_tot / self.N), np.full(self.N, dp_c_tot / self.N)
         self.p_h_in_des, self.p_c_in_des = hi["p"], ci["p"]
         self.UA_total_des = float(self.UA_des.sum())
         self.name = None
 
-    def _ratio(self, m, m_des, pr, des):
-        Re_r = (m / m_des) * des["mu"] / pr["mu"]
-        Pr, Pr_d = pr["cp"] * pr["mu"] / pr["k"], des["cp"] * des["mu"] / des["k"]
-        return Re_r ** self.a * (Pr / Pr_d) ** self.b * (pr["k"] / des["k"])
+    def _ratio(self, m, m_des, pr, des, Re_des, nu_des):
+        """h / h_des of one segment side, with the local Re, Pr and the regime of the correlation (0 Ngo, 1 blend, 2 laminar)."""
+        Re = Re_des * (m / m_des) * des["mu"] / pr["mu"]
+        Pr = pr["cp"] * pr["mu"] / pr["k"]
+        nu, _, reg = zigzag_nu_f(Re, Pr, self.ref)
+        return nu / nu_des * (pr["k"] / des["k"]), Re, Pr, reg
 
     def _march(self, h_ho, m_h, m_c, h_hot_in, cold_in, p_h, p_c):
         N = self.N
@@ -181,11 +265,12 @@ class SegmentedRecuperator:
         o["Th"][0], o["Tc"][0], o["hh"][0], o["hc"][0] = Th, Tc, h_h, h_c
         Q_i, UA_i, Re_h, Re_c, Pr_h, Pr_c = (np.zeros(N) for _ in range(6))
         rho_h, rho_c, mu_h, mu_c = (np.zeros(N) for _ in range(4))
+        reg_h, reg_c = np.zeros(N, int), np.zeros(N, int)
         cross = False
         for i in range(N):
             ph, pc = self.tab.props(h_h, p_h[i]), self.tab.props(h_c, p_c[i])
-            Rh = self._ratio(m_h, self.m_h_des, ph, self.hot_des[i])
-            Rc = self._ratio(m_c, self.m_c_des, pc, self.cold_des[i])
+            Rh, Re_h[i], Pr_h[i], reg_h[i] = self._ratio(m_h, self.m_h_des, ph, self.hot_des[i], self._Re_des_h[i], self._nu_des_h[i])
+            Rc, Re_c[i], Pr_c[i], reg_c[i] = self._ratio(m_c, self.m_c_des, pc, self.cold_des[i], self._Re_des_c[i], self._nu_des_c[i])
             UA = self.UA_des[i] / (self.fh[i] / Rh + self.fc[i] / Rc + self.fw[i])
             dT0 = Th - Tc
             ph2, pc2 = p_h[i + 1], p_c[i + 1]
@@ -211,30 +296,29 @@ class SegmentedRecuperator:
             Th2, Tc2 = ends(Q)
             cross = cross or (Th2 - Tc2 <= 0.0)
             Q_i[i], UA_i[i] = Q, UA
-            Re_h[i] = self.hot_des[i]["mu"] / ph["mu"] * m_h / self.m_h_des * self._Re_des_h[i]
-            Re_c[i] = self.cold_des[i]["mu"] / pc["mu"] * m_c / self.m_c_des * self._Re_des_c[i]
-            Pr_h[i], Pr_c[i] = ph["cp"] * ph["mu"] / ph["k"], pc["cp"] * pc["mu"] / pc["k"]
             rho_h[i], rho_c[i], mu_h[i], mu_c[i] = ph["rho"], pc["rho"], ph["mu"], pc["mu"]
             h_h, h_c, Th, Tc = h_h + Q / m_h, h_c + Q / m_c, Th2, Tc2
             o["Th"][i + 1], o["Tc"][i + 1], o["hh"][i + 1], o["hc"][i + 1] = Th, Tc, h_h, h_c
         return h_h, {"Q_i": Q_i, "UA_i": UA_i, "Re_h": Re_h, "Re_c": Re_c, "Pr_h": Pr_h, "Pr_c": Pr_c, "rho_h": rho_h,
-                     "rho_c": rho_c, "mu_h": mu_h, "mu_c": mu_c, "cross": cross, **o}
+                     "rho_c": rho_c, "mu_h": mu_h, "mu_c": mu_c, "reg_h": reg_h, "reg_c": reg_c, "cross": cross, **o}
 
     def attach_reynolds(self, shares):
-        """Design Reynolds numbers per segment (from the shares table), used only to report the Reynolds number off-design."""
+        """Kept for compatibility: the design Reynolds numbers are now read in the constructor."""
         self._Re_des_h = shares["Re_hot"].to_numpy(float)
         self._Re_des_c = shares["Re_cold"].to_numpy(float)
 
     def _dp_profiles(self, m_h, m_c, hot_in_p, cold_in_p, m=None):
-        N = self.N
-        if m is None:                                          # first guess: design split, scaled by the flow only
-            dh = np.full(N, self.dp_h_des * (m_h / self.m_h_des) ** (2.0 + self.fd))
-            dc = np.full(N, self.dp_c_des * (m_c / self.m_c_des) ** (2.0 + self.fd))
+        """Pressure at the N + 1 segment boundaries. dp_i = dp_i,des (f / f_des) (rho_des / rho) (m / m_des)^2."""
+        N, fz = self.N, lambda Re: zigzag_nu_f(Re, 1.0, self.ref)[1]
+        rh, rc_ = m_h / self.m_h_des, m_c / self.m_c_des
+        if m is None:                                          # first guess: design properties, scaled by the flow only
+            dh = np.array([self.dp_h_des[i] * fz(self._Re_des_h[i] * rh) / self._f_des_h[i] * rh ** 2 for i in range(N)])
+            dc = np.array([self.dp_c_des[i] * fz(self._Re_des_c[i] * rc_) / self._f_des_c[i] * rc_ ** 2 for i in range(N)])
         else:
-            dh = np.array([self.dp_h_des * (self.hot_des[i]["rho"] / m["rho_h"][i]) * (m_h / self.m_h_des) ** (2.0 + self.fd)
-                           * (m["mu_h"][i] / self.hot_des[i]["mu"]) ** (-self.fd) for i in range(N)])
-            dc = np.array([self.dp_c_des * (self.cold_des[i]["rho"] / m["rho_c"][i]) * (m_c / self.m_c_des) ** (2.0 + self.fd)
-                           * (m["mu_c"][i] / self.cold_des[i]["mu"]) ** (-self.fd) for i in range(N)])
+            dh = np.array([self.dp_h_des[i] * fz(m["Re_h"][i]) / self._f_des_h[i] * (self.hot_des[i]["rho"] / m["rho_h"][i]) * rh ** 2
+                           for i in range(N)])
+            dc = np.array([self.dp_c_des[i] * fz(m["Re_c"][i]) / self._f_des_c[i] * (self.cold_des[i]["rho"] / m["rho_c"][i]) * rc_ ** 2
+                           for i in range(N)])
         p_h = np.concatenate([[0.0], np.zeros(N)])
         p_h[N] = hot_in_p
         for i in range(N - 1, -1, -1):
@@ -296,12 +380,20 @@ class SegmentedRecuperator:
         q = float(m["Q_i"].sum())
         qm = q_max({"h": hot_in["h"], "p": p_h[-1], "T": self.tab.T(hot_in["h"], p_h[-1])}, cold_in, m_hot, m_cold)
         dT = m["Th"] - m["Tc"]
-        out_re = int(((m["Re_h"] < self.Re_lim[0]) | (m["Re_h"] > self.Re_lim[1])).sum() + ((m["Re_c"] < self.Re_lim[0]) | (m["Re_c"] > self.Re_lim[1])).sum())
+        out = lambda v, lim: (v < lim[0]) | (v > lim[1])
+        re_h, re_c = out(m["Re_h"], self.Re_lim), out(m["Re_c"], self.Re_lim)
+        pr_h, pr_c = out(m["Pr_h"], self.Pr_lim), out(m["Pr_c"], self.Pr_lim)
+        out_re, out_pr = int(re_h.sum() + re_c.sum()), int(pr_h.sum() + pr_c.sum())
+        out_any = int((re_h | pr_h).sum() + (re_c | pr_c).sum())
+        n_low = int((m["reg_h"] > 0).sum() + (m["reg_c"] > 0).sum())       # segment sides on the blend or laminar branch
+        n_lam = int((m["reg_h"] == 2).sum() + (m["reg_c"] == 2).sum())      # segment sides fully laminar
         return {"q": q, "eps": q / qm, "q_max": qm, "UA": float(m["UA_i"].sum()), "min_dT": float(dT.min()), "cross": m["cross"],
                 "hot_out": {"h": float(m["hh"][0]), "p": float(p_h[0]), "T": float(m["Th"][0])},
                 "cold_out": {"h": float(m["hc"][-1]), "p": float(p_c[-1]), "T": float(m["Tc"][-1])},
                 "dp_hot": float(hot_in["p"] - p_h[0]), "dp_cold": float(cold_in["p"] - p_c[-1]),
                 "Re_hot_min": float(m["Re_h"].min()), "Re_cold_min": float(m["Re_c"].min()),
                 "Re_hot_max": float(m["Re_h"].max()), "Re_cold_max": float(m["Re_c"].max()),
-                "Pr_hot_max": float(m["Pr_h"].max()), "Pr_cold_max": float(m["Pr_c"].max()), "n_outside_Re": out_re,
+                "Pr_hot_max": float(m["Pr_h"].max()), "Pr_cold_max": float(m["Pr_c"].max()),
+                "Pr_hot_min": float(m["Pr_h"].min()), "Pr_cold_min": float(m["Pr_c"].min()),
+                "n_outside_Re": out_re, "n_outside_Pr": out_pr, "n_outside": out_any, "n_low_Re": n_low, "n_laminar": n_lam,
                 "Q_i": m["Q_i"], "UA_i": m["UA_i"], "T_hot": m["Th"], "T_cold": m["Tc"], "Re_hot": m["Re_h"], "Re_cold": m["Re_c"]}

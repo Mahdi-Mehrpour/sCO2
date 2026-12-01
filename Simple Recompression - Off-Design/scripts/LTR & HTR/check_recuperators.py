@@ -1,13 +1,14 @@
 """Checks of the segmented off-design recuperator model (HTR and LTR) against the design point and the lumped fixed-UA model.
 
 The segmented model keeps the design segment conductances and resistance shares (tables/HTR_resistance_shares.csv, LTR_...) and
-lets every segment follow the local flows and properties (Ngo zigzag exponents, Re^0.629 Pr^0.317). Both models use the same design.
+lets every segment follow the local flows and properties (Ngo zigzag above Re 3500, de la Torre et al. 2021 zigzag correlations below,
+blended between). Both models use the same design.
 A  Design: duty, outlet temperatures, minimum dT and pressure drops of the segmented model at the design inlets and flows.
-B  Part load: both flows scaled together (inlet states kept): effectiveness, minimum dT, UA relative to design, and the number of
-   segments outside the correlation range (Re 3500-22000, Pr 0.75-2.2).
+B  Part load: both flows scaled together (inlet states kept): effectiveness, minimum dT, UA relative to design, the number of
+   segment sides on the low-Re branch (blend or laminar) and outside the Pr range 0.75-2.2.
 C  Recompression fraction: only the LTR cold flow (1 - x) m changes (component response, inlet states kept).
 D  Design figure (from the resistance-share tables).
-Output: tables/recuperator_checks.csv, figures/recuperator_checks.png, figures/recuperator_design.png,
+Output: tables/recuperator_checks.csv, figures/recuperator_checks.png, figures/recuperator_correlation.png, figures/recuperator_design.png,
 tables/co2_recuperator_table.npz (CO2 property table, built on the first run).
 Run from the repository folder:  python "Simple Recompression - Off-Design/scripts/LTR & HTR/check_recuperators.py"
 Run recuperator_resistance_shares.py first. """
@@ -71,6 +72,8 @@ def row(case, name, fh, fc, a, b):
             "seg duty (MW)": a["q"] / 1e6, "seg effectiveness": a["eps"], "seg min dT (K)": a["min_dT"], "seg UA / UA design": a["UA"] / SEG[name].UA_total_des,
             "seg hot outlet (C)": a["hot_out"]["T"] - K, "seg cold outlet (C)": a["cold_out"]["T"] - K, "seg dp hot (kPa)": a["dp_hot"] / 1e3,
             "seg dp cold (kPa)": a["dp_cold"] / 1e3, "Re hot min": a["Re_hot_min"], "Re cold min": a["Re_cold_min"], "segments outside Re range": a["n_outside_Re"],
+            "segments outside Pr range": a["n_outside_Pr"], "segments outside Re or Pr range": a["n_outside"],
+            "segments on low-Re branch": a["n_low_Re"], "segments laminar": a["n_laminar"],
             "lumped duty (MW)": b["q"] / 1e6, "lumped effectiveness": b["eps"], "lumped min dT (K)": b["min_dT"],
             "lumped hot outlet (C)": b["hot_out"]["T"] - K, "lumped cold outlet (C)": b["cold_out"]["T"] - K}
 
@@ -86,6 +89,8 @@ for name in ("HTR", "LTR"):
     print(f"       dp hot {a['dp_hot'] / 1e3:.1f} kPa (design {(d['hot_in']['p'] - ho['p']) / 1e3:.1f}), cold {a['dp_cold'] / 1e3:.1f} kPa "
           f"({(d['cold_in']['p'] - co['p']) / 1e3:.1f}); Re hot {a['Re_hot_min']:.0f}-{a['Re_hot_max']:.0f}, cold {a['Re_cold_min']:.0f}-{a['Re_cold_max']:.0f}; "
           f"{a['n_outside_Re']} segment-sides outside the Re range")
+    print(f"       Pr hot {a['Pr_hot_min']:.3f}-{a['Pr_hot_max']:.3f}, cold {a['Pr_cold_min']:.3f}-{a['Pr_cold_max']:.3f}; "
+          f"{a['n_outside_Pr']} segment-sides outside the Pr range 0.75-2.2")
     rows.append(row("A design", name, 1.0, 1.0, a, b))
 
 print("\nB. Part load: both flows x factor, inlet states fixed (segmented | lumped fixed UA)")
@@ -95,7 +100,8 @@ for name in ("HTR", "LTR"):
         a, b = seg_run(name, f, f), lump_run(name, f, f)
         rows.append(row("B part load", name, f, f, a, b))
         print(f"  {name} flow {f:.1f}: eff {a['eps']:.3f} | {b['eps']:.3f}, min dT {a['min_dT']:5.2f} | {b['min_dT']:5.2f} K, UA {a['UA'] / SEG[name].UA_total_des:.3f} of design, "
-              f"Re cold min {a['Re_cold_min']:6.0f}, outside range {a['n_outside_Re']:2d}")
+              f"Re cold min {a['Re_cold_min']:6.0f}, outside Re range {a['n_outside_Re']:2d} (low-Re branch {a['n_low_Re']:2d}, "
+              f"laminar {a['n_laminar']:2d}), outside Pr range {a['n_outside_Pr']:2d}")
 
 print("\nC. LTR cold flow (1 - x) m, hot flow and inlet states fixed (segmented | lumped)")
 for xv in [0.15, 0.20, 0.25, x, 0.30, 0.35]:
@@ -121,12 +127,18 @@ for name, c in (("HTR", BLUE), ("LTR", ORANGE)):
     ax[0, 1].plot(f_, d["lumped min dT (K)"], color=c, lw=1.4, ls=":", marker="s", ms=4, mfc="none", label=f"{name} lumped, fixed UA")
     ax[0, 2].plot(f_, d["seg UA / UA design"], color=c, lw=2, marker="o", ms=5, label=name)
     ax[1, 1].plot(f_, d["Re cold min"], color=c, lw=2, marker="o", ms=5, label=f"{name} cold side")
-    ax[1, 2].plot(f_, d["segments outside Re range"], color=c, lw=2, marker="o", ms=5, label=name)
+    ax[1, 2].plot(f_, d["segments on low-Re branch"], color=c, lw=2, marker="o", ms=5, label=f"{name}: Re < 3500 (blend or laminar)")
+    ax[1, 2].plot(f_, d["segments laminar"], color=c, lw=1.4, ls="--", marker="^", ms=4, label=f"{name}: Re < 2200 (laminar)")
+    ax[1, 2].plot(f_, d["segments outside Pr range"], color=c, lw=1.2, ls=":", marker="s", ms=4, mfc="none", label=f"{name}: outside Pr 0.75-2.2")
 ax[0, 0].set_ylabel("Effectiveness (-)"); ax[0, 1].set_ylabel("Minimum temperature difference (K)")
 ax[0, 2].set_ylabel("UA relative to design"); ax[1, 1].set_ylabel("Lowest Reynolds number (cold side)")
-ax[1, 1].axhline(rc_re := float(ref["Re_min"]), color=GREY, ls="--", lw=1); ax[1, 1].text(0.41, rc_re * 1.03, "correlation limit 3500", fontsize=8, color=GREY)
-ax[1, 2].set_ylabel("Segment-sides outside the Ngo range (of 120)")
-titles = ["(a) Part load, both flows scaled", "(b) Part load, both flows scaled", "(c) Segment UA follows the flow", "", "(e) Reynolds number of the cold side", "(f) Validity of the correlation"]
+rc_re = float(ref["Re_min"])
+re_lam = float(ref["Re_lam"]) if "Re_lam" in ref.index else 2200.0
+ax[1, 1].axhline(rc_re, color=GREY, ls="--", lw=1); ax[1, 1].text(0.41, rc_re * 1.03, f"Ngo lower limit {rc_re:.0f}", fontsize=8, color=GREY)
+ax[1, 1].axhline(re_lam, color=GREY, ls=":", lw=1); ax[1, 1].text(0.41, re_lam * 1.03, f"laminar below {re_lam:.0f} (de la Torre)", fontsize=8, color=GREY)
+ax[1, 2].set_ylabel("Segment-sides (of 60 per exchanger)")
+titles = ["(a) Part load, both flows scaled", "(b) Part load, both flows scaled", "(c) Segment UA follows the flow", "",
+          "(e) Reynolds number of the cold side", "(f) Correlation branch and Pr range"]
 for a, t in zip(ax.ravel(), titles):
     if t:
         a.set_title(t, fontsize=10)
@@ -139,7 +151,8 @@ ax[1, 0].axvline(x, color=GREY, lw=1, ls="--"); ax[1, 0].set_xlabel("Recompressi
 bx = ax[1, 0].twinx()
 bx.plot(dC["x"], dC["seg effectiveness"], color=BLUE, lw=1.8, ls="--", marker="s", ms=5, label="segmented: effectiveness (right)")
 bx.set_ylabel("LTR effectiveness (-)")
-ax[1, 0].legend(handles=ax[1, 0].get_lines() + bx.get_lines(), frameon=False, fontsize=8, loc="best")
+ax[1, 0].legend(handles=[l for l in ax[1, 0].get_lines() + bx.get_lines() if not l.get_label().startswith("_")],
+                frameon=False, fontsize=8, loc="best")
 ax[1, 0].set_title("(d) LTR response to x (other states fixed)", fontsize=10)
 for a in list(ax.ravel()) + [bx]:
     a.spines["top"].set_visible(False)
@@ -149,6 +162,41 @@ fig.suptitle("Off-design recuperators: segmented model against the lumped fixed-
 fig.tight_layout(rect=(0, 0, 1, 0.96))
 fig.savefig(dp.FIGURES / "recuperator_checks.png", dpi=170)
 print(f"Saved: {dp.TABLES / 'recuperator_checks.csv'} and {dp.FIGURES / 'recuperator_checks.png'}")
+
+
+def correlation_figure():
+    """Nu and f of the zigzag correlation across the branches (both low_Re_model settings) and the pressure drop against flow."""
+    Re = np.geomspace(500, 25000, 400)
+    fig, ax = plt.subplots(1, 3, figsize=(15.5, 4.6))
+    for mdl, ls, lab in ((1, "-", "de la Torre shape, anchored to Ngo"), (0, ":", "Ngo extrapolated")):
+        r_ = ref.copy(); r_["low_Re_model"] = mdl
+        for Pr, c in ((1.1, BLUE), (1.7, ORANGE)):
+            v = np.array([rc.zigzag_nu_f(x, Pr, r_)[:2] for x in Re])
+            ax[0].plot(Re, v[:, 0], ls, color=c, lw=1.8, label=f"Pr {Pr}: {lab}")
+            if Pr == 1.1:
+                ax[1].plot(Re, v[:, 1], ls, color=GREY if mdl else DARK_, lw=1.8, label=lab)
+    for a in ax[:2]:
+        a.set_xscale("log"); a.set_xlabel("Reynolds number (-)")
+        for x_, t_ in ((float(ref["Re_min"]), "Ngo lower limit"), (re_lam, "laminar / turbulent (de la Torre)")):
+            a.axvline(x_, color=GREY, lw=0.8, ls="--")
+        a.grid(True, which="both", color="#dddddd", lw=0.6)
+    ax[0].set_yscale("log"); ax[0].set_ylabel("Nusselt number (-)"); ax[0].set_title("(a) Nu across the branches", fontsize=10)
+    ax[0].legend(frameon=False, fontsize=7.5)
+    ax[1].set_ylabel("Fanning friction factor (-)"); ax[1].set_title("(b) f across the branches", fontsize=10); ax[1].legend(frameon=False, fontsize=8)
+    for name, c in (("HTR", BLUE), ("LTR", ORANGE)):
+        d = df[(df["case"] == "B part load") & (df["exchanger"] == name)].sort_values("flow factor hot")
+        ax[2].plot(d["flow factor hot"], d["seg dp cold (kPa)"], "o-", color=c, lw=2, ms=5, label=f"{name} cold side")
+        ax[2].plot(d["flow factor hot"], d["seg dp hot (kPa)"], "s--", color=c, lw=1.4, ms=4, mfc="none", label=f"{name} hot side")
+    ax[2].set_xscale("log"); ax[2].set_yscale("log"); ax[2].set_xlabel("Flow relative to design (both sides)"); ax[2].set_ylabel("Pressure drop (kPa)")
+    ax[2].set_title("(c) Pressure drop against flow (smooth = no cliff)", fontsize=10); ax[2].legend(frameon=False, fontsize=8)
+    ax[2].grid(True, which="both", color="#dddddd", lw=0.6)
+    fig.tight_layout()
+    fig.savefig(dp.FIGURES / "recuperator_correlation.png", dpi=170)
+    print(f"Wrote {dp.FIGURES / 'recuperator_correlation.png'}")
+
+
+DARK_ = "#0f3f7d"
+correlation_figure()
 
 
 def design_figure():
