@@ -13,9 +13,8 @@ from sco2.cycle_adv import recompression_adv, _pinch_profile
 from sco2.heat_source_adv import EAF, couple_heater
 from sco2.plant_splitflow import get_gas
 sys.path.insert(0, str(Path(__file__).resolve().parent / "Gas Heater"))   # heater.py lives in its own folder
-sys.path.insert(0, str(Path(__file__).resolve().parent / "Cooler"))       # air_cooler.py lives in its own folder
+sys.path.insert(0, str(Path(__file__).resolve().parent / "Cooler"))       # water_cooler.py lives in its own folder
 from heater import ua_design
-from air_cooler import design_ua, CP_AIR, R_AIR, P_ATM
 
 K = 273.15
 FLUID = "CO2"
@@ -65,25 +64,9 @@ def heater_design(res, hs):
             "T7": res["states"][7]["T"], "min_dT": hs["min_dT"]}
 
 
-# dry air cooler (placeholders, as in the earlier cooling module): design ambient 25 C, air warms by 10 K, fan 200 Pa, eta 0.65
-AIR = {"T_in": 25.0 + K, "dT": 10.0, "fan_dp": 200.0, "eta_fan": 0.65}
-
-
-def cooler_design(res, hs, x):
-    """Inputs and design UA of the dry air cooler: CO2 inlet state (state 10) and flow (1 - x) m, air inlet temperature,
-    design air flow and design fan power. UA by the same 30-segment method as the earlier cooling module."""
-    st, m = res["states"], hs["m_co2"]
-    m_co2 = (1.0 - x) * m
-    UA, m_air, Q = design_ua(st[10], st[1], m_co2, DP_COOLER, AIR["T_in"], AIR["dT"])
-    rho = P_ATM / (R_AIR * AIR["T_in"])
-    P_fan = (m_air / rho) * AIR["fan_dp"] / AIR["eta_fan"]
-    return {"co2_in": st[10], "m_co2": m_co2, "dp": DP_COOLER, "T_air_in": AIR["T_in"], "m_air": m_air, "UA": UA,
-            "Q": Q, "T1": st[1]["T"], "P_fan": P_fan}
-
-
 def water_cooler_design(res, hs, x):
     """Inputs of the water-cooled cooler (straight-channel PCHE fed by a wet cooling tower): CO2 inlet state (state 10),
-    outlet state (state 1) and flow (1 - x) m. The same duty as the dry air cooler; the geometry, the water flow and the
+    outlet state (state 1) and flow (1 - x) m. The geometry, the water flow and the
     tower are derived in Cooler/cooler_resistance_shares.py."""
     st, m = res["states"], hs["m_co2"]
     m_co2 = (1.0 - x) * m

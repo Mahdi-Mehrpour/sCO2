@@ -38,7 +38,8 @@ print(f"Cycle assembled in {time.time() - t0:.0f} s. Design: m {m0:.3f} kg/s, x 
       f"heater duty {m0 * res['q_in'] / 1e6:.3f} MW")
 
 print("\nA. Closure residuals at the design unknowns (scaled; 1 = 0.1 % of m, 10 kPa, 10 kJ/kg, 1 kPa, 10 kJ/kg, 10 kJ/kg, 1 kPa)")
-c = {"T_gas": cyc.T_gas_des, "m_gas": cyc.m_gas_des, "T_wb": cyc.T_wb_des, "N_mc": 1.0, "N_rc": 1.0, "r_cool": 1.0, "bypass": 0.0, "p1": cyc.p1_des}
+c = {"T_gas": cyc.T_gas_des, "m_gas": cyc.m_gas_des, "T_wb": cyc.T_wb_des, "N_mc": 1.0, "N_rc": 1.0, "r_cool": 1.0, "bypass": 0.0, "p1": cyc.p1_des,
+     "fan_only": False}                                              # same defaults as solve(): water and tower air scaled together
 r0, i0 = cyc._eval(cyc.u0, c)
 names = ["turbine flow - m", "p4 - p3", "h8 turbine", "h9 HTR hot out", "p9 HTR hot out", "h10 LTR hot out", "p10 LTR - cooler"]
 for n_, v in zip(names, r0):
@@ -46,7 +47,7 @@ for n_, v in zip(names, r0):
 
 print("\nB. Solve at the design operating point")
 sol = cyc.solve()
-print(f"   converged {sol['converged']}, max residual {sol['max_residual']:.1e}, {sol['n_eval']} evaluations, {sol['time']:.0f} s")
+print(f"   converged {sol['converged']}, max residual {sol['max_residual']:.1e}, {sol['n_eval_total']} evaluations, {sol['time_total']:.0f} s")
 rows = []
 print(f"   {'state':>5} {'T (C)':>9} {'design':>9} {'dT (K)':>8} | {'p (MPa)':>9} {'design':>9}")
 for k in range(1, 11):
@@ -72,7 +73,7 @@ if args.extra:
              ("gas temperature -50 K", dict(T_gas=cyc.T_gas_des - 50.0))]
     for label, kw in cases:
         s = cyc.solve(guess=sol["u"], **kw)
-        print(f"  {label}: converged {s['converged']} (res {s['max_residual']:.1e}, {s['n_eval']} evals, {s['time']:.0f} s)")
+        print(f"  {label}: converged {s['converged']} (res {s['max_residual']:.1e}, {s['n_eval_total']} evals, {s['time_total']:.0f} s)")
         print(f"     m {s['m']:.2f} kg/s, x {s['x']:.3f}, p2 {s['p2'] / 1e6:.2f} MPa, T1 {s['T1'] - K:.2f} C, T7 {s['T7'] - K:.1f} C, "
               f"net {s['W_net'] / 1e6:.3f} MW, eta {s['eta_cycle'] * 100:.2f} %, stack {s['T_stack'] - K:.1f} C")
         print(f"     flags {s['flags']}")
