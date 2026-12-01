@@ -1,7 +1,8 @@
 """Off-design model of the radial-inflow turbine at constant speed (Dyreby 2014, Section 3.3).
 
-Fixed hardware, fixed shaft speed (gearbox and synchronous generator), so the velocity ratio changes only through the
-isentropic enthalpy drop:
+Fixed hardware, fixed shaft speed. The turbine shares one shaft with the recompressor (46,981 rpm); the only gearbox is between
+the turbine and the synchronous generator. The model uses only the velocity ratio relative to design, so the speed itself
+enters only through size(). The velocity ratio changes only through the isentropic enthalpy drop:
     spouting velocity   C_s = sqrt(2 dh_s)                       dh_s: isentropic enthalpy drop to the outlet pressure
     velocity ratio      nu  = nu_des * C_s_des / C_s             nu_des = 0.7071 (efficiency maximum)
     efficiency          eta = eta_des * 2 nu sqrt(1 - nu**2) / (2 nu_des sqrt(1 - nu_des**2))      (= eta_des at design)
@@ -15,6 +16,7 @@ from scipy.optimize import brentq
 
 FLUID = "CO2"
 NU_DES = 1.0 / np.sqrt(2.0)                    # velocity ratio of maximum efficiency
+NU_RANGE = (0.50, 0.94)                        # velocity-ratio range covered by the supplied efficiency table
 
 
 def state_Tp(T, p):
@@ -66,8 +68,20 @@ class RadialTurbine:
             m = self.A_eff * out["rho_out"] * Cs
         else:
             m = self.K_t * np.sqrt(p_in * s_in["rho"]) * np.sqrt(max(1.0 - 1.0 / beta ** 2, 0.0))
-        return {"m": float(m), "eta": eta, "nu": float(nu), "Cs": Cs, "dh_s": dh_s, "w": w, "power": float(m) * w,
-                "beta": beta, **out}
+        return {"m": float(m), "eta": eta, "nu": float(nu), "nu_ok": bool(NU_RANGE[0] <= nu <= NU_RANGE[1]), "Cs": Cs, "dh_s": dh_s,
+                "w": w, "power": float(m) * w, "beta": beta, **out}
+
+    def size(self, N_rpm):
+        """Rotor tip speed U = nu_des * C_s,des (m/s) and rotor diameter D = 60 U / (pi N) (m) at the shaft speed N_rpm."""
+        U = NU_DES * self.Cs_des
+        return {"U": U, "D": 60.0 * U / (np.pi * N_rpm), "N_rpm": N_rpm}
+
+    def spouting_mach(self, T_in, p_in, p_out):
+        """C_s divided by the speed of sound at the turbine inlet. A value near or above 1 means the nozzle may be choked, so the
+        nozzle law (un-choked) would overstate the swallowing capacity and Stodola is the closer law. Indicator only."""
+        s_in = state_Tp(T_in, p_in)
+        Cs = float(np.sqrt(2.0 * (s_in["h"] - PropsSI("H", "P", p_out, "S", s_in["s"], FLUID))))
+        return Cs / PropsSI("A", "T", T_in, "P", p_in, FLUID)
 
     def inlet_pressure(self, m, T_in, p_out, p_hi=80e6):
         """Inlet pressure at which the turbine passes the mass flow m (kg/s) for the inlet temperature and outlet pressure:
