@@ -68,10 +68,13 @@ def solve(UA, hot_in, cold_in, m_hot, m_cold, dp_hot, dp_cold, n=30, rtol=1e-7):
 # ---------------------------------------------------------------------------------------------------------------------
 class CO2Table:
     """Cubic-spline tables of T, rho and mu of CO2 on an (h, p) grid (built once from CoolProp, cached in an .npz file).
-    k and cp are always taken from CoolProp (splines were not accurate enough for them near the pseudo-critical line)."""
+    Thermal conductivity k: spline of k(h, p) on the same grid (cached in <table>_k.npz). Specific heat: cp = 1 / (dT/dh) at constant p,
+    the analytic derivative of the T spline (a spline of cp itself fails at the pseudo-critical peak; this one agrees with CoolProp to
+    0.02 % at the 99th percentile). FAST = False restores the CoolProp calls (set it before the cycle is built; used for comparisons)."""
     H = np.arange(250e3, 1000.1e3, 2e3)
     P = np.arange(7.0e6, 27.01e6, 0.5e6)
     NAMES = ("T", "D", "V")
+    FAST = True
 
     def __init__(self, cache=None):
         Z = None
@@ -96,6 +99,31 @@ class CO2Table:
             if cache is not None:
                 np.savez(cache, H=self.H, P=self.P, **Z)
         self.sp = {k: RectBivariateSpline(self.H, self.P, Z[k], kx=3, ky=3) for k in self.NAMES}
+        self._build_k(cache)
+
+    def _build_k(self, cache):
+        """Spline of the thermal conductivity k(h, p), cached next to the main table."""
+        kc = None if cache is None else Path(cache).with_name(Path(cache).stem + "_k.npz")
+        L = None
+        if kc is not None and kc.exists():
+            z = np.load(kc)
+            if z["H"].shape == self.H.shape and z["P"].shape == self.P.shape:
+                L = z["L"]
+        if L is None:
+            L = np.full((len(self.H), len(self.P)), np.nan)
+            for j, p in enumerate(self.P):
+                for i, h in enumerate(self.H):
+                    try:
+                        L[i, j] = PropsSI("L", "H", h, "P", p, FLUID)
+                    except ValueError:
+                        pass
+            for i in range(1, len(self.H)):                 # points outside the property range: copy the neighbour at lower h
+                bad = np.isnan(L[i])
+                L[i][bad] = L[i - 1][bad]
+            L[0][np.isnan(L[0])] = 0.0
+            if kc is not None:
+                np.savez(kc, H=self.H, P=self.P, L=L)
+        self.sp_k = RectBivariateSpline(self.H, self.P, L, kx=3, ky=3)
 
     def inside(self, h, p):
         return self.H[0] <= h <= self.H[-1] and self.P[0] <= p <= self.P[-1]
@@ -114,7 +142,11 @@ class CO2Table:
         g = lambda q: PropsSI(q, "H", h, "P", p, FLUID)
         if not self.inside(h, p):
             return {"rho": g("D"), "mu": g("V"), "k": g("L"), "cp": g("C")}
-        return {"rho": float(self.sp["D"].ev(h, p)), "mu": float(self.sp["V"].ev(h, p)), "k": g("L"), "cp": g("C")}
+        if not self.FAST:
+            return {"rho": float(self.sp["D"].ev(h, p)), "mu": float(self.sp["V"].ev(h, p)), "k": g("L"), "cp": g("C")}
+        dTdh = float(self.sp["T"].ev(h, p, dx=1))
+        return {"rho": float(self.sp["D"].ev(h, p)), "mu": float(self.sp["V"].ev(h, p)), "k": float(self.sp_k.ev(h, p)),
+                "cp": 1.0 / dTdh if dTdh > 1e-9 else g("C")}
 
     def accuracy(self, n=300, seed=1, p_lo=7.6e6):
         rng = np.random.default_rng(seed)
