@@ -11,8 +11,13 @@ R_co2 and R_water are the ratios of the local heat-transfer coefficients to the 
          is followed; the wall-temperature effect of Dang & Hihara is not repeated here)
   water: h = Nu(Re, Pr) k / Dh; Nu = 4.089 (laminar) below Re 2300, Gnielinski above 4000, linear (VDI) interpolation between.
          Most segments are laminar at design, so the water-side coefficient hardly responds to the water flow.
-CO2 pressure drop per segment: dp = dp_des (rho_des / rho) (m / m_des)^2. Water pressure drop: friction factor with Re^-1
-(laminar) turning into Re^-0.2 (turbulent) with the same interpolation weight.
+CO2 pressure drop: the design drop (cycle value) is split between the segments by f L / rho; off-design
+dp_i = dp_i,des (f / f_des) (rho_des / rho) (m / m_des)^2. Water pressure drop: the same form, with f = 15.78 / Re (laminar)
+turning into Filonenko (turbulent) with the interpolation weight of nu_water. nu_water, f_water and f_co2 are also used by
+cooler_resistance_shares.py, so the design shares and the off-design model follow the same rules.
+Limitation: the CO2-side scaling uses bulk properties (Re^0.8 Pr^0.4 k); near the cp peak this can overstate the change of h
+by up to about 2x in a few segments (Dang & Hihara damps it with a wall-bulk mean cp). The CO2 side carries 10-30 % of the
+resistance there, so the effect on UA is about +-10 % in those segments.
 
 Rating mode (solve): given the water inlet temperature and flow, the CO2 inlet enthalpy and flow and the CO2 outlet pressure
 p1, find the CO2 outlet temperature T1, the duty, the water outlet temperature and the CO2 inlet pressure. The segments are
@@ -47,6 +52,14 @@ def _gnielinski(Re, Pr):
 
 
 RE_LAM, RE_TURB = 2300.0, 4000.0                       # laminar below RE_LAM, turbulent above RE_TURB (set from the reference data)
+F_LAM_RE = 15.78                                       # Fanning f Re of the semicircular duct, laminar (Shah & London)
+
+
+def set_transition(ref):
+    """Set the laminar / turbulent limits of the water side from the reference data (used by the model and the shares script)."""
+    global RE_LAM, RE_TURB
+    RE_LAM = float(ref["re_lam_max"]) if "re_lam_max" in ref.index else 2300.0
+    RE_TURB = float(ref["re_turb_full"]) if "re_turb_full" in ref.index else 4000.0
 
 
 def turb_weight(Re):
@@ -59,7 +72,27 @@ def nu_water(Re, Pr, nu_lam=4.089):
     w = turb_weight(Re)
     if w <= 0.0:
         return nu_lam
-    return (1.0 - w) * nu_lam + w * _gnielinski(max(Re, 4000.0), Pr)
+    return (1.0 - w) * nu_lam + w * _gnielinski(max(Re, RE_TURB), Pr)
+
+
+def f_turb(Re):
+    """Fanning friction factor, smooth tube (Filonenko / 4)."""
+    return (0.79 * math.log(Re) - 1.64) ** -2 / 4.0
+
+
+def f_water(Re):
+    """Water-side Fanning friction factor with the same interpolation weight as nu_water: 15.78 / Re laminar,
+    Filonenko above RE_TURB."""
+    w = turb_weight(Re)
+    f_l = F_LAM_RE / Re
+    if w <= 0.0:
+        return f_l
+    return (1.0 - w) * f_l + w * f_turb(max(Re, RE_TURB))
+
+
+def f_co2(Re):
+    """CO2-side Fanning friction factor (turbulent at all practical flows; 16 / Re below Re 2300, as in the design script)."""
+    return f_turb(Re) if Re > 2300.0 else 16.0 / Re
 
 
 class CO2Table:
@@ -133,9 +166,8 @@ class WaterCooler:
     def __init__(self, shares, design, ref, tower=None, table_path=None):
         """shares: DataFrame of cooler_resistance_shares.csv; design: design_point.water_cooler_design(); ref: Series of
         cooler_reference_data.csv (float values by name); tower: CoolingTower (needed by solve_coupled only)."""
-        global RE_LAM, RE_TURB
         self.tower, self.ref = tower, ref
-        RE_LAM, RE_TURB = float(ref.get("re_lam_max", 2300.0)), float(ref.get("re_turb_full", 4000.0))
+        set_transition(ref)
         self.tab = CO2Table(table_path)
         self.P_W, self.dT_loop = float(ref["p_water"]), float(ref["dT_loop"])
         d_ch = float(ref["d_ch"])
@@ -168,7 +200,16 @@ class WaterCooler:
         for i in range(self.N):
             self.wat_des[i]["cp"] = CPW
         self.Pr_w_des = np.array([CPW * w["mu"] / w["k"] for w in self.wat_des])
-        self.dp_c_seg = (co_i["p"] - co_o["p"]) / self.N      # design CO2 pressure drop per segment (cycle value, equal split)
+        # design CO2 pressure drop (cycle value) split between the segments by f L / rho (as in the heater and the recuperators)
+        dp_c_tot = co_i["p"] - co_o["p"]
+        if {"Re_co2", "L_seg (m)", "rho_co2"} <= set(s.columns):
+            self.Re_c_des = s["Re_co2"].to_numpy(float)
+            self.f_c_des = np.array([f_co2(r) for r in self.Re_c_des])
+            wgt = self.f_c_des * s["L_seg (m)"].to_numpy(float) / s["rho_co2"].to_numpy(float)
+            self.dp_c_seg = dp_c_tot * wgt / wgt.sum()
+        else:                                                  # older shares table: equal split, friction slope ignored
+            self.Re_c_des, self.f_c_des = None, None
+            self.dp_c_seg = np.full(self.N, dp_c_tot / self.N)
         self.dp_w_des = self._water_dp_des(s)
         self.Nu_w_des = np.array([nu_water(self.Re_w_des[i], self.Pr_w_des[i]) for i in range(self.N)])
         self.UA_total_des = float(self.UA_des.sum())
@@ -196,8 +237,7 @@ class WaterCooler:
             Re, L = float(s["Re_water"][i]), float(s["L_seg (m)"][i])
             rho, mu = float(s["rho_water"][i]), float(s["mu_water"][i])
             G = Re * mu / self.Dh
-            fw = (0.79 * math.log(Re) - 1.64) ** -2 / 4 if Re > 2300 else 15.78 / Re
-            out[i] = 4.0 * fw * (L / self.Dh) * G ** 2 / (2.0 * rho)
+            out[i] = 4.0 * f_water(Re) * (L / self.Dh) * G ** 2 / (2.0 * rho)
         return out
 
     # ------------------------------------------------------------------ one pass through the segments
@@ -221,7 +261,8 @@ class WaterCooler:
             Nu = nu_water(Re_w_i, CPW * w["mu"] / w["k"])
             R_w = (Nu / self.Nu_w_des[i]) * (w["k"] / dw["k"])
             UA = self.UA_des[i] / (self.fc[i] / R_c + self.fw[i] + self.fwat[i] / R_w)
-            p2 = p + self.dp_c_seg * (d["rho"] / c["rho"]) * r_c ** 2
+            f_ratio = 1.0 if self.f_c_des is None else f_co2(self.Re_c_des[i] * Re_ratio_c) / self.f_c_des[i]
+            p2 = p + self.dp_c_seg[i] * f_ratio * (d["rho"] / c["rho"]) * r_c ** 2
             dT0 = Tc - Tw
 
             def hot(Q):
@@ -245,9 +286,7 @@ class WaterCooler:
             Tc2, Tw2 = hot(Q)
             if Tc2 - Tw2 <= 0.0:
                 cross = True
-            wt = turb_weight(Re_w_i)
-            m_exp = 1.0 - 0.8 * wt
-            dpw += self.dp_w_des[i] * r_w ** (2.0 - m_exp) * (w["mu"] / dw["mu"]) ** m_exp * (dw["rho"] / w["rho"])
+            dpw += self.dp_w_des[i] * (f_water(Re_w_i) / f_water(self.Re_w_des[i])) * r_w ** 2 * (dw["rho"] / w["rho"])
             Qs[i], UAs[i], Re_w[i], cp_pk[i] = Q, UA, Re_w_i, c["cp"]
             h, p, Tc, Tw = h + Q / m_c, p2, Tc2, Tw2
             o["Tc"][i + 1], o["Tw"][i + 1], o["p"][i + 1], o["h"][i + 1] = Tc, Tw, p, h

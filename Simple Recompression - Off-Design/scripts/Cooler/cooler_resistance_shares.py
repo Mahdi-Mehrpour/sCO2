@@ -12,7 +12,9 @@ CO2-side correlations (--correlation):
   dang_hihara (default): Dang & Hihara (2004), Int. J. Refrig. 27, 736-747, Eqs. (21)-(27).
   pitla: Pitla, Groll & Ramadhyani (2002), Int. J. Refrig. 25, 887-895, Eqs. (1)-(5).
   gnielinski: bulk properties only.
-Water side: Gnielinski (laminar Nu = 4.089 below Re 2300). The wall-temperature-dependent CO2 correlations iterate on the
+Water side: water_cooler.nu_water (laminar Nu = 4.089 below Re 2300, Gnielinski above 4000, linear between) and
+water_cooler.f_water, the same rules as the off-design model. Water channels per CO2 channel: n_ch_water_frac (default 0.5,
+turbulent water side); --water-frac 1 --tag laminar reproduces the earlier laminar layout (conservative bound). The wall-temperature-dependent CO2 correlations iterate on the
 CO2-side wall temperature of each segment.
 Output: tables/cooler_resistance_shares[_<tag>].csv (one row per segment) and the printed summary.
 Run from the repository folder:  python "Simple Recompression - Off-Design/scripts/Cooler/cooler_resistance_shares.py" """
@@ -30,10 +32,13 @@ import CoolProp.CoolProp as CP
 
 import design_point as dp
 from cooling_tower import CoolingTower, merkel_number
+from water_cooler import nu_water, f_water, f_co2, set_transition     # same water and friction rules as the off-design model
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--correlation", default="dang_hihara", choices=["dang_hihara", "pitla", "gnielinski"])
 ap.add_argument("--tag", default="", help="suffix of the output file")
+ap.add_argument("--water-frac", type=float, default=None,
+                help="water channels per CO2 channel (overrides n_ch_water_frac; 1.0 = the earlier laminar layout)")
 args = ap.parse_args()
 CORR = args.correlation
 
@@ -42,11 +47,13 @@ d_ch, t_plate, k_wall, G_c_des = ref["d_ch"], ref["t_plate"], ref["k_wall"], ref
 F_MULT, N_SEG, PINCH_MIN = ref["f_mult"], int(ref["n_seg"]), ref["pinch_min"]
 T_wb_des, approach, dT_loop = ref["T_wb_des"], ref["approach"], ref["dT_loop"]
 LG_des, n_merkel, P_W = ref["LG_des"], ref["n_merkel"], ref["p_water"]
+W_FRAC = args.water_frac if args.water_frac is not None else (float(ref["n_ch_water_frac"]) if "n_ch_water_frac" in ref.index else 1.0)
+set_transition(ref)
 
 A_ch = math.pi * d_ch ** 2 / 8
 P_w = math.pi * d_ch / 2 + d_ch
 Dh = 4 * A_ch / P_w
-R_wall = (t_plate - d_ch / 2) / (k_wall * P_w)          # K.m/W per channel pair per metre
+R_wall = (t_plate - d_ch / 2) / (k_wall * P_w)          # K.m/W per CO2 channel per metre (kept for W_FRAC < 1: approximation)
 
 res, hs, x = dp.load_design()
 D = dp.water_cooler_design(res, hs, x)
@@ -106,7 +113,8 @@ def h_co2(G, p, b, Tw):
     return Nu * f_["k"] / Dh
 
 
-n_ch = m_c / (G_c_des * A_ch)
+n_ch = m_c / (G_c_des * A_ch)                         # CO2 channels
+n_ch_w = W_FRAC * n_ch                                  # water channels (W_FRAC < 1: double banking, e.g. 2 CO2 plates per water plate)
 G_c = m_c / (n_ch * A_ch)
 T_w_in = T_wb_des + approach + dT_loop
 
@@ -132,7 +140,7 @@ for _ in range(60):
 m_w = hi
 pts = profile(m_w)
 T_w_out = pts[-1][3]
-G_w = m_w / (n_ch * A_ch)
+G_w = m_w / (n_ch_w * A_ch)
 
 rows, L_tot, dp_c, dp_w, warn = [], 0.0, 0.0, 0.0, 0
 for i in range(N_SEG):
@@ -144,8 +152,8 @@ for i in range(N_SEG):
     wp = water(Twat)
     Re_w = G_w * Dh / wp["mu"]
     Pr_w = wp["cp"] * wp["mu"] / wp["k"]
-    h_w = gnielinski(Re_w, Pr_w) * wp["k"] / Dh
-    R_w = 1 / (h_w * P_w)
+    h_w = nu_water(Re_w, Pr_w) * wp["k"] / Dh
+    R_w = 1 / (h_w * P_w * W_FRAC)                      # per CO2 channel: W_FRAC water channels share its heat
     Twall = 0.5 * (Tb + Twat)
     for _ in range(30):
         h_c = h_co2(G_c, pm, bulk, Twall)
@@ -161,16 +169,15 @@ for i in range(N_SEG):
     L_seg = UA_i * R / n_ch
     L_tot += L_seg
     Re_c = G_c * Dh / bulk["mu"]
-    fc = (0.79 * math.log(Re_c) - 1.64) ** -2 / 4 if Re_c > 2300 else 16 / Re_c
-    fw = (0.79 * math.log(Re_w) - 1.64) ** -2 / 4 if Re_w > 2300 else 15.78 / Re_w
+    fc, fw = f_co2(Re_c), f_water(Re_w)
     dp_c += F_MULT * fc * (L_seg / Dh) * G_c ** 2 / (2 * bulk["rho"])
     dp_w += F_MULT * fw * (L_seg / Dh) * G_w ** 2 / (2 * wp["rho"])
-    warn += Re_w < 2300 or Re_c < 2300
+    warn += Re_w < float(ref.get("re_turb_full", 4000.0)) or Re_c < 2300
     rows.append({"seg": i + 1, "f_from": i / N_SEG, "f_to": (i + 1) / N_SEG, "Q_i (W)": Q / N_SEG,
                  "T_co2_mean (C)": Tb - 273.15, "T_water_mean (C)": Twat - 273.15, "T_wall_co2 (C)": Twall - 273.15,
                  "dT_min_seg (K)": min(dT1, dT2), "UA_i (W/K)": UA_i, "L_seg (m)": L_seg,
                  "f_co2": R_c / R, "f_wall": R_wall / R, "f_water": R_w / R, "h_co2 (W/m2K)": h_c, "h_water (W/m2K)": h_w,
-                 "Re_co2": Re_c, "Re_water": Re_w, "cp_co2 (J/kgK)": bulk["cp"], "rho_co2": bulk["rho"],
+                 "Re_co2": Re_c, "Re_water": Re_w, "G_water": G_w, "water_frac": W_FRAC, "cp_co2 (J/kgK)": bulk["cp"], "rho_co2": bulk["rho"],
                  "mu_co2": bulk["mu"], "k_co2": bulk["k"], "rho_water": wp["rho"], "mu_water": wp["mu"],
                  "k_water": wp["k"], "cp_water": wp["cp"]})
 
@@ -186,14 +193,17 @@ print(f"=== MAIN COOLER ({CORR}) ===")
 print(f"Design from the cycle: duty {Q / 1e6:.3f} MW, CO2 {m_c:.2f} kg/s, state 10 {D['co2_in']['T'] - dp.K:.1f} C "
       f"{p_in / 1e6:.3f} MPa -> state 1 {D['T1'] - dp.K:.1f} C {p_out / 1e6:.3f} MPa")
 print(f"UA {UA / 1e6:.3f} MW/K, water {m_w:.1f} kg/s ({T_w_in:.1f} -> {T_w_out:.1f} C), minimum dT {PINCH_MIN} K by design")
-print(f"Channels per side {n_ch:,.0f}, G CO2/water {G_c:.0f}/{G_w:.0f} kg/m2s, Dh {Dh * 1e3:.3f} mm")
+print(f"Channels: CO2 {n_ch:,.0f}, water {n_ch_w:,.0f} ({W_FRAC:g} per CO2 channel); G CO2/water {G_c:.0f}/{G_w:.0f} kg/m2s, Dh {Dh * 1e3:.3f} mm")
+print(f"Water Re {df['Re_water'].min():,.0f}-{df['Re_water'].max():,.0f}: laminar (< {ref.get('re_lam_max', 2300):.0f}) "
+      f"{int((df['Re_water'] < ref.get('re_lam_max', 2300)).sum())}, transition {int(((df['Re_water'] >= ref.get('re_lam_max', 2300)) & (df['Re_water'] < ref.get('re_turb_full', 4000))).sum())}, "
+      f"turbulent {int((df['Re_water'] >= ref.get('re_turb_full', 4000)).sum())} segments")
 print(f"Shares (UA-weighted): CO2 {wavg('f_co2'):.2f}, wall {wavg('f_wall'):.2f}, water {wavg('f_water'):.2f}")
 print(f"cp peak in segment {i_pk + 1} (CO2 {df['T_co2_mean (C)'][i_pk]:.2f} C): h_co2 {df['h_co2 (W/m2K)'][i_pk]:.0f}, "
       f"CO2 share {df['f_co2'][i_pk]:.2f}, water share {df['f_water'][i_pk]:.2f}")
 print(f"Hot end: CO2 share {df['f_co2'].iloc[-1]:.2f}, water share {df['f_water'].iloc[-1]:.2f}; "
       f"CO2 outlet single-phase check: T1 {D['T1'] - dp.K:.1f} C at {p_out / 1e6:.3f} MPa (critical 31.0 C / 7.38 MPa)")
 print(f"Channel length {L_tot:.3f} m; friction dp CO2 {dp_c / 1e3:.1f} kPa ({dp_c / p_in * 100:.2f} % of inlet, "
-      f"cycle assumes {D['dp'] * 100:.1f} %), water {dp_w / 1e3:.1f} kPa; {int(warn)} segments with Re < 2300")
+      f"cycle assumes {D['dp'] * 100:.1f} %), water {dp_w / 1e3:.1f} kPa; {int(warn)} segments not fully turbulent")
 
 tower = CoolingTower(T_wb_des, T_w_in - dT_loop, T_w_out - dT_loop, m_w, LG_des, n_merkel)
 print("\n=== COOLING TOWER (Merkel) ===")

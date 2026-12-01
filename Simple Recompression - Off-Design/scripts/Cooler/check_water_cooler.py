@@ -3,15 +3,17 @@
 A  Design: the design water inlet temperature and flows must give the design duty, T1 = 32 C, water outlet and minimum dT.
 B  Wet-bulb temperature: water and tower air flow fixed at design; T1 is the result (cold water from the tower model).
 C  Flow: water flow (and tower air flow at constant L/G, or water flow alone) at the design wet bulb: how much T1 falls with
-   more flow, what the pump and the tower fan cost. The water side is laminar at design, so the gain is small.
+   more flow, what the pump and the tower fan cost (with a laminar water side, --tag laminar, the gain is small).
 D  Control: the flow (water and tower air at constant L/G) that holds T1 = 32 C at each wet-bulb temperature, up to the pump limit
    (1.3 x design) and the fan limit; beyond that T1 rises. Auxiliary power and evaporation are reported.
 E  Water-side Reynolds number per segment (laminar below 2300) at design and at the highest flow.
 F  Design temperature profile of the cooler with the minimum dT and the cp peak (pseudo-critical region).
 The CO2 inlet enthalpy, flow and outlet pressure are the design values in every case; in the cycle they move as well.
-Output: tables/water_cooler_checks.csv, figures/water_cooler_checks.png (the figure is refreshed on every run).
+Output: tables/water_cooler_checks[_<tag>].csv, figures/water_cooler_checks[_<tag>].png (refreshed on every run).
+--tag laminar checks the conservative bound (shares from cooler_resistance_shares.py --water-frac 1 --tag laminar).
 Run from the repository folder:  python "Simple Recompression - Off-Design/scripts/Cooler/check_water_cooler.py"
 The first run also builds a CO2 property table (cached afterwards in tables/co2_cooler_table.npz). Run cooler_resistance_shares.py first."""
+import argparse
 import sys
 import time
 from pathlib import Path
@@ -33,11 +35,16 @@ plt.rcParams.update({"font.family": "serif", "font.serif": ["Times New Roman", "
 BLUE, ORANGE, AQUA, GREY = "#2a78d6", "#eb6834", "#1baf7a", "#6b7280"
 T1_TARGET = dp.T1
 
+ap = argparse.ArgumentParser()
+ap.add_argument("--tag", default="", help="shares table cooler_resistance_shares_<tag>.csv (e.g. laminar); outputs get the same suffix")
+args = ap.parse_args()
+SFX = f"_{args.tag}" if args.tag else ""
+
 t0 = time.time()
 ref = pd.read_csv(HERE / "cooler_reference_data.csv").set_index("parameter")["value"].astype(float)
-shares_file = dp.TABLES / "cooler_resistance_shares.csv"
+shares_file = dp.TABLES / f"cooler_resistance_shares{SFX}.csv"
 if not shares_file.exists():
-    sys.exit(f"{shares_file} is missing: run cooler_resistance_shares.py first.")
+    sys.exit(f"{shares_file} is missing: run cooler_resistance_shares.py{' --water-frac 1 --tag ' + args.tag if args.tag else ''} first.")
 res, hs, x = dp.load_design()
 D = dp.water_cooler_design(res, hs, x)
 shares = load_shares(shares_file)
@@ -124,14 +131,17 @@ for Twb in (10.0, 15.0, 20.0, 25.0, 28.0):
 
 # ---- E Reynolds number
 rE_hi = C[-1][2]
-print("\nE  Water-side Reynolds number: segments above 2300 "
-      f"{rA['n_turb']}/{n} at design (Re max {rA['Re_w_max']:.0f}), {rE_hi['n_turb']}/{n} at 1.3 x flow (Re max {rE_hi['Re_w_max']:.0f})")
+RL, RT = float(ref.get("re_lam_max", 2300.0)), float(ref.get("re_turb_full", 4000.0))
+cnt = lambda r: (int((r["Re_w"] < RL).sum()), int(((r["Re_w"] >= RL) & (r["Re_w"] < RT)).sum()), int((r["Re_w"] >= RT).sum()))
+print(f"\nE  Water-side Reynolds number (laminar < {RL:.0f}, transition, turbulent >= {RT:.0f}): segments "
+      f"{'/'.join(map(str, cnt(rA)))} at design (Re {rA['Re_w'].min():.0f}-{rA['Re_w_max']:.0f}), "
+      f"{'/'.join(map(str, cnt(rE_hi)))} at 1.3 x flow (Re {rE_hi['Re_w'].min():.0f}-{rE_hi['Re_w_max']:.0f})")
 print(f"   cp peak at {rA['f_pc'] * 100:.0f} % of the exchanger from the CO2 outlet")
 for i in range(n):
     add("E", seg=i + 1, Re_water_design=rA["Re_w"][i], Re_water_1p3=rE_hi["Re_w"][i])
 print(f"\nRun time {time.time() - t0:.0f} s")
 
-pd.DataFrame(rows).round(5).to_csv(dp.TABLES / "water_cooler_checks.csv", index=False, encoding="utf-8-sig")
+pd.DataFrame(rows).round(5).to_csv(dp.TABLES / f"water_cooler_checks{SFX}.csv", index=False, encoding="utf-8-sig")
 
 # ---------------- figure
 fig, ax = plt.subplots(2, 3, figsize=(14, 8))
@@ -167,7 +177,8 @@ a = ax[1, 1]
 seg = np.arange(1, n + 1)
 a.plot(seg, rA["Re_w"], "-", color=BLUE, label="design")
 a.plot(seg, rE_hi["Re_w"], "-", color=ORANGE, label="1.3 x flow")
-a.axhline(2300, color=GREY, ls="--", lw=0.8)
+a.axhline(RL, color=GREY, ls="--", lw=0.8)
+a.axhline(RT, color=GREY, ls=":", lw=0.8)
 a.set(xlabel="Segment (1 = CO2 outlet / water inlet)", ylabel="Water-side Re", title="E  Water-side Reynolds number")
 a.legend(fontsize=8)
 a = ax[1, 2]
@@ -181,7 +192,7 @@ a.legend(fontsize=8)
 for q in ax.ravel():
     q.grid(alpha=0.25)
 fig.suptitle("Off-design water-cooled cooler (PCHE) with a wet cooling tower, design wet bulb "
-             f"{WB:.0f} °C", fontsize=11)
+             f"{WB:.0f} °C, {float(shares['water_frac'].iloc[0]) if 'water_frac' in shares else 1.0:g} water channel per CO2 channel", fontsize=11)
 fig.tight_layout(rect=(0, 0, 1, 0.96))
-fig.savefig(dp.FIGURES / "water_cooler_checks.png", dpi=170)
-print(f"Saved: {dp.TABLES / 'water_cooler_checks.csv'} and {dp.FIGURES / 'water_cooler_checks.png'}")
+fig.savefig(dp.FIGURES / f"water_cooler_checks{SFX}.png", dpi=170)
+print(f"Saved: {dp.TABLES / f'water_cooler_checks{SFX}.csv'} and {dp.FIGURES / f'water_cooler_checks{SFX}.png'}")
