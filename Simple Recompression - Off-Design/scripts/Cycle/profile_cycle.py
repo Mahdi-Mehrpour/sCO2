@@ -13,7 +13,8 @@ from cycle_offdesign import OffDesignCycle
 
 res, hs, x = dp.load_design()
 cyc = OffDesignCycle(dp, res, hs, x)
-c = {"T_gas": cyc.T_gas_des, "m_gas": cyc.m_gas_des, "T_wb": cyc.T_wb_des, "N_mc": 1.0, "N_rc": 1.0, "r_cool": 1.0, "bypass": 0.0, "p1": cyc.p1_des}
+c = {"T_gas": cyc.T_gas_des, "m_gas": cyc.m_gas_des, "T_wb": cyc.T_wb_des, "N_mc": 1.0, "N_rc": 1.0, "r_cool": 1.0, "bypass": 0.0, "p1": cyc.p1_des,
+     "fan_only": False}
 cyc._eval(cyc.u0, c)                                     # warm-up (first calls build caches)
 cyc.timers.clear()
 n = 3

@@ -223,15 +223,24 @@ class OffDesignCycle:
                 c["cbp"] = float(min(max((h_t - h_c) / (h_10 - h_c), 0.02), 0.9))       # first guess from the enthalpy balance of the mixing
                 active.append("cbp")
         elif hold_T1 is not None and sol["converged"] and t1_control != "bypass":
+            # Fan-only T1 control with no other control: r_cool is found by a 1-D secant on T1(r_cool), every point being the robust
+            # cycle solve with r_cool fixed. (As an extra unknown of the coupled hybr solve it needs 3x the evaluations and stalled.)
+            nest = (t1_control == "fan" and hold_T7 is None and hold_p2 is None and hold_x is None and not active)
+            use_r = True
             if sol["T1"] > hold_T1 + 0.01:                      # T1 too high: is the largest cooler flow enough?
                 probe = self._run(dict(c, r_cool=r_bounds[1]), sol["u"][:7], tuple(n for n in active if n == "N_rc"), tol, verbose, maxfev)
                 if probe["converged"] and probe["T1"] > hold_T1:
                     c["r_cool"], sol = r_bounds[1], probe       # no: fix the flow at its limit, T1 floats
                     fixed.append("r_cool")
+                    use_r = False
+            if use_r:
+                if nest:
+                    sol, at_bound = self._hold_T1_by_flow(c, sol, hold_T1, r_bounds, tol, verbose, maxfev)
+                    sol["controls"] = {"r_cool": sol["r_cool"]}
+                    if at_bound:
+                        fixed.append("r_cool")
                 else:
                     active.append("r_cool")
-            else:
-                active.append("r_cool")
         if hold_p2 is not None and sol["p2"] > hold_p2 + 1e3:
             active.append("N_mc")
         if hold_T7 is not None and sol["T7"] > hold_T7 + 0.05 and "bypass" not in active:
@@ -266,6 +275,41 @@ class OffDesignCycle:
         if sol["converged"]:
             self.last_u = sol["u"][:7]
         return sol
+
+    def _hold_T1_by_flow(self, c, sol, hold_T1, r_bounds, tol, verbose, maxfev, t_tol=2e-3):
+        """Flow factor r_cool that holds T1 = hold_T1 (secant on T1(r_cool); each point is a cycle solve with r_cool fixed, started from
+        the previous one). T1 falls with r_cool (about -8 K per unit). Starts from the solution sol (at c['r_cool']). Returns
+        (solution, at_bound); at_bound is True if r_cool stopped at a bound with T1 still off target. converged is False if the
+        secant does not reach |T1 - hold_T1| < t_tol (K) in 12 steps."""
+        lo, hi = r_bounds
+        clamp = lambda r: min(max(r, lo), hi)
+        u = sol["u"][:7]
+
+        def F(r):
+            s = self._run(dict(c, r_cool=r), u, (), tol, verbose, maxfev)
+            return s["T1"] - hold_T1, s
+        r_a, f_a, s_a = clamp(c["r_cool"]), sol["T1"] - hold_T1, sol
+        if abs(f_a) < t_tol:
+            return s_a, False
+        r_b = clamp(r_a + f_a / 8.0)
+        if r_b == r_a:                                                # wants to go beyond a bound
+            return s_a, True
+        f_b, s_b = F(r_b)
+        for _ in range(12):
+            if not s_b["converged"]:
+                return s_b, False
+            u = s_b["u"][:7]
+            if abs(f_b) < t_tol:
+                return s_b, False
+            if f_b == f_a:
+                break
+            r_c = r_b - f_b * (r_b - r_a) / (f_b - f_a)
+            if clamp(r_c) == r_b and r_c != r_b:                      # at a bound, secant wants to go further
+                return s_b, True
+            r_a, f_a, r_b = r_b, f_b, clamp(r_c)
+            f_b, s_b = F(r_b)
+        s_b["converged"] = False
+        return s_b, False
 
     def _run(self, c, g, active, tol, verbose, maxfev=120):
         """Solve the cycle with the given active controls as extra unknowns (start values: current values of the controls)."""
