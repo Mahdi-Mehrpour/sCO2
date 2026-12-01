@@ -39,8 +39,8 @@ import water_cooler as wc
 from cooling_tower import CoolingTower
 
 K = 273.15
-KEY = {"bypass": "bypass", "r_cool": "r_cool", "N_mc": "N_mc", "cbp": "cbp"}            # control name -> key of the operating-point dictionary
-CTRL_SCALE = {"bypass": 0.1, "r_cool": 1.0, "N_mc": 1.0, "cbp": 0.1}
+KEY = {"bypass": "bypass", "r_cool": "r_cool", "N_mc": "N_mc", "cbp": "cbp", "N_rc": "N_rc"}            # control name -> key of the operating-point dictionary
+CTRL_SCALE = {"bypass": 0.1, "r_cool": 1.0, "N_mc": 1.0, "cbp": 0.1, "N_rc": 1.0}
 
 
 class OffDesignCycle:
@@ -161,31 +161,41 @@ class OffDesignCycle:
                 extra.append((st2["p"] - c["hold_p2"]) / 1e5)
             elif name == "cbp":
                 extra.append((st1["T"] - c["hold_T1"]) / 10.0)
+            elif name == "N_rc":
+                extra.append((x - c["hold_x"]) / 0.01)
         res = np.concatenate([res, extra])
-        info = {"m": m, "x": x, "bypass": c["bypass"], "cbp": f_b, "r_cool": c["r_cool"], "N_mc": c["N_mc"], "cool": cool, "mcp": mcp, "rcp": rcp_, "ltr": ltr, "htr": htr, "hr": hr, "tb": tb,
+        info = {"m": m, "x": x, "bypass": c["bypass"], "cbp": f_b, "r_cool": c["r_cool"], "N_mc": c["N_mc"], "N_rc": c["N_rc"], "cool": cool, "mcp": mcp, "rcp": rcp_, "ltr": ltr, "htr": htr, "hr": hr, "tb": tb,
                 "st": {1: st1, 2: st2, 3: st3, 4: st4, 5: {"h": h5, "p": p5}, 6: st6, 7: st7, 8: {"h": h8, "p": p8},
                        9: {"h": h9, "p": p9}, 10: st10}, "residual": res}
         return res, info
 
     def solve(self, T_gas=None, m_gas=None, T_wb=None, N_mc=1.0, N_rc=1.0, r_cool=1.0, bypass=0.0, p1=None,
-              hold_T7=None, hold_T1=None, hold_p2=None, r_bounds=(0.3, 1.3), bypass_bounds=(0.0, 0.9), N_bounds=(0.6, 1.0),
+              hold_T7=None, hold_T1=None, hold_p2=None, hold_x=None, r_bounds=(0.3, 1.3), bypass_bounds=(0.0, 0.9), N_bounds=(0.6, 1.0), N_rc_bounds=(0.6, 1.2),
               guess=None, tol=1e-8, maxfev=120, cool_mode="both", r_water=None, t1_control="fan", cbp0=None, cbp=0.0, verbose=False):
         """Operating point. cool_mode 'both': r_cool scales water and tower air together; 'fan': r_cool scales the tower air flow (fan speed) only, water at design flow. r_water (optional) sets the cooling water flow as a ratio of design flow, whatever cool_mode is. t1_control (with hold_T1): 'fan' = fan speed (r_cool); 'bypass' = cooler bypass only (fan stays at r_cool; cbp0 = optional first guess of the bypass fraction, which skips the uncontrolled first solve); cbp = fixed cooler bypass fraction when it is not controlled; 'fan+bypass' = fan speed down to its lower bound r_bounds[0], then the cooler bypass (cbp = fraction of the main compressor flow that skips the cooler and is mixed back before the compressor). Speeds N_mc, N_rc are ratios of the design speed.
         Controls (all optional, solved together with the cycle as extra unknowns, each within its bounds):
           hold_T7 (K)  : gas bypass, used only if T7 would otherwise exceed this value;
           hold_T1 (K)  : cooler flow factor (water and tower air at constant L/G);
-          hold_p2 (Pa) : main compressor speed, used only if p2 would otherwise exceed this value.
+          hold_p2 (Pa) : main compressor speed, used only if p2 would otherwise exceed this value;
+          hold_x       : recompression fraction held at this value by the recompressor speed N_rc (free-speed recompressor, e.g. a separate drive);
+                         without it N_rc is fixed (N_rc argument, 1.0 = the recompressor on the turbine shaft at design speed) and x floats.
         A control that reaches a bound is fixed at the bound (one at a time) and its target is then left to float.
         Returns a dictionary of results (converged flag, residuals, states, flows, powers, heat input, stack temperature, flags)."""
         c = {"T_gas": self.T_gas_des if T_gas is None else T_gas, "m_gas": self.m_gas_des if m_gas is None else m_gas,
              "T_wb": self.T_wb_des if T_wb is None else T_wb, "N_mc": N_mc, "N_rc": N_rc, "r_cool": r_cool,
-             "bypass": bypass, "p1": self.p1_des if p1 is None else p1, "hold_T7": hold_T7, "hold_T1": hold_T1, "hold_p2": hold_p2, "fan_only": cool_mode == "fan", "r_water": r_water, "cbp": cbp}
-        bounds = {"bypass": bypass_bounds, "r_cool": r_bounds, "N_mc": N_bounds, "cbp": (0.0, 0.95)}
+             "bypass": bypass, "p1": self.p1_des if p1 is None else p1, "hold_T7": hold_T7, "hold_T1": hold_T1, "hold_p2": hold_p2, "hold_x": hold_x, "fan_only": cool_mode == "fan", "r_water": r_water, "cbp": cbp}
+        bounds = {"bypass": bypass_bounds, "r_cool": r_bounds, "N_mc": N_bounds, "cbp": (0.0, 0.95), "N_rc": N_rc_bounds}
         g = (self.last_u if guess is None else np.asarray(guess, float))[:7]
         t0 = time.time()
         self.n_eval = 0
         active, fixed = [], []
-        if hold_T1 is not None and t1_control == "bypass" and cbp0 is not None:       # start directly with the bypass control active (no uncontrolled first solve)
+        if hold_x is not None:                                                         # free-speed recompressor: start directly with N_rc as an unknown
+            sol = self._run(c, g, ("N_rc",), tol, verbose, maxfev)
+            if sol["converged"]:
+                active.append("N_rc")
+            else:
+                sol = self._run(c, g, (), tol, verbose, maxfev)
+        elif hold_T1 is not None and t1_control == "bypass" and cbp0 is not None:       # start directly with the bypass control active (no uncontrolled first solve)
             c["cbp"] = cbp0
             sol = self._run(c, g, ("cbp",), tol, verbose, maxfev)
             active.append("cbp")
@@ -214,7 +224,7 @@ class OffDesignCycle:
                 active.append("cbp")
         elif hold_T1 is not None and sol["converged"] and t1_control != "bypass":
             if sol["T1"] > hold_T1 + 0.01:                      # T1 too high: is the largest cooler flow enough?
-                probe = self._run(dict(c, r_cool=r_bounds[1]), sol["u"][:7], (), tol, verbose, maxfev)
+                probe = self._run(dict(c, r_cool=r_bounds[1]), sol["u"][:7], tuple(n for n in active if n == "N_rc"), tol, verbose, maxfev)
                 if probe["converged"] and probe["T1"] > hold_T1:
                     c["r_cool"], sol = r_bounds[1], probe       # no: fix the flow at its limit, T1 floats
                     fixed.append("r_cool")
