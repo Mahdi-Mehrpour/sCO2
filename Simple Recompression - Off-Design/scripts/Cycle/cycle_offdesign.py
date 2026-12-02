@@ -276,40 +276,47 @@ class OffDesignCycle:
             self.last_u = sol["u"][:7]
         return sol
 
-    def _hold_T1_by_flow(self, c, sol, hold_T1, r_bounds, tol, verbose, maxfev, t_tol=2e-3):
-        """Flow factor r_cool that holds T1 = hold_T1 (secant on T1(r_cool); each point is a cycle solve with r_cool fixed, started from
-        the previous one). T1 falls with r_cool (about -8 K per unit). Starts from the solution sol (at c['r_cool']). Returns
-        (solution, at_bound); at_bound is True if r_cool stopped at a bound with T1 still off target. converged is False if the
-        secant does not reach |T1 - hold_T1| < t_tol (K) in 12 steps."""
-        lo, hi = r_bounds
-        clamp = lambda r: min(max(r, lo), hi)
-        u = sol["u"][:7]
-
-        def F(r):
-            s = self._run(dict(c, r_cool=r), u, (), tol, verbose, maxfev)
-            return s["T1"] - hold_T1, s
-        r_a, f_a, s_a = clamp(c["r_cool"]), sol["T1"] - hold_T1, sol
-        if abs(f_a) < t_tol:
-            return s_a, False
-        r_b = clamp(r_a + f_a / 8.0)
-        if r_b == r_a:                                                # wants to go beyond a bound
-            return s_a, True
-        f_b, s_b = F(r_b)
-        for _ in range(12):
-            if not s_b["converged"]:
-                return s_b, False
-            u = s_b["u"][:7]
-            if abs(f_b) < t_tol:
-                return s_b, False
-            if f_b == f_a:
-                break
-            r_c = r_b - f_b * (r_b - r_a) / (f_b - f_a)
-            if clamp(r_c) == r_b and r_c != r_b:                      # at a bound, secant wants to go further
-                return s_b, True
-            r_a, f_a, r_b = r_b, f_b, clamp(r_c)
-            f_b, s_b = F(r_b)
-        s_b["converged"] = False
-        return s_b, False
+    def _hold_T1_by_flow(self, c, sol, hold_T1, r_bounds, tol, verbose, maxfev, t_tol=2e-3, max_step=0.2):
+        """Flow factor r_cool that holds T1 = hold_T1: safeguarded secant on T1(r_cool). Each point is a cycle solve with r_cool fixed,
+        started from the previous one. T1 falls with r_cool (about -8 to -9 K per unit). Starts from the solution sol (at c['r_cool']).
+        Safeguards: a step is at most max_step; once the target is bracketed a step outside the bracket becomes a bisection; a cycle
+        solve that fails (for example the compressor collapsing when T1 is pushed above the pseudo-critical temperature) is retried
+        at half the step. Returns (solution, at_bound); at_bound is True if r_cool stopped at a bound with T1 still off target.
+        converged is False if the target is not reached."""
+        lo_b, hi_b = r_bounds
+        clamp = lambda r: min(max(r, lo_b), hi_b)
+        r_a, s_a = clamp(c["r_cool"]), sol
+        f_a = sol["T1"] - hold_T1
+        prev = None                                                   # (r, f) of the previous converged point (secant)
+        r_L = r_H = None                                              # bracket: T1 above the target at r_L, below it at r_H
+        for _ in range(30):
+            if abs(f_a) < t_tol:
+                return s_a, False
+            if f_a > 0.0:
+                r_L = r_a if r_L is None else max(r_L, r_a)
+            else:
+                r_H = r_a if r_H is None else min(r_H, r_a)
+            if prev is not None and prev[1] != f_a:
+                r_new = r_a - f_a * (r_a - prev[0]) / (f_a - prev[1])
+            else:
+                r_new = r_a + f_a / 8.0
+            r_new = min(max(r_new, r_a - max_step), r_a + max_step)
+            if r_L is not None and r_H is not None and not (r_L < r_new < r_H):
+                r_new = 0.5 * (r_L + r_H)
+            r_new = clamp(r_new)
+            if r_new == r_a:                                          # wants to go beyond a bound
+                return s_a, True
+            for _try in range(6):                                     # failed solve: back off halfway to the last good point
+                s_n = self._run(dict(c, r_cool=r_new), s_a["u"][:7], (), tol, verbose, maxfev)
+                if s_n["converged"]:
+                    break
+                r_new = r_a + 0.5 * (r_new - r_a)
+            else:
+                return s_n, False
+            prev = (r_a, f_a)
+            r_a, s_a, f_a = r_new, s_n, s_n["T1"] - hold_T1
+        s_a["converged"] = False
+        return s_a, False
 
     def _run(self, c, g, active, tol, verbose, maxfev=120):
         """Solve the cycle with the given active controls as extra unknowns (start values: current values of the controls)."""
