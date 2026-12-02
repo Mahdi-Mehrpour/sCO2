@@ -71,8 +71,8 @@ class CO2Table:
     Thermal conductivity k: spline of k(h, p) on the same grid (cached in <table>_k.npz). Specific heat: cp = 1 / (dT/dh) at constant p,
     the analytic derivative of the T spline (a spline of cp itself fails at the pseudo-critical peak; this one agrees with CoolProp to
     0.02 % at the 99th percentile). FAST = False restores the CoolProp calls (set it before the cycle is built; used for comparisons)."""
-    H = np.arange(250e3, 1000.1e3, 2e3)
-    P = np.arange(7.0e6, 27.01e6, 0.5e6)
+    H = np.arange(250e3, 1200.1e3, 2e3)                  # up to 1200 kJ/kg: hot turbine outlet at high gas temperature
+    P = np.arange(7.0e6, 30.01e6, 0.5e6)                 # up to 30 MPa: p2 reaches 27.5 MPa at a cold wet bulb without control
     NAMES = ("T", "D", "V")
     FAST = True
 
