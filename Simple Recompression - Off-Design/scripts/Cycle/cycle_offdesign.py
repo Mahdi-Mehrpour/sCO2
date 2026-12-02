@@ -361,7 +361,7 @@ class OffDesignCycle:
         def f(z):
             try:
                 r, _ = self._eval(z * scales, c)
-            except (ValueError, RuntimeError, ZeroDivisionError, OverflowError):
+            except (ValueError, RuntimeError, ZeroDivisionError, OverflowError, TypeError):      # TypeError: a trial point can produce complex numbers in a property lookup
                 return np.full(n, 1e3)
             if verbose:
                 print(f"    eval {self.n_eval:3d}: max |residual| {np.abs(r).max():.2e}")

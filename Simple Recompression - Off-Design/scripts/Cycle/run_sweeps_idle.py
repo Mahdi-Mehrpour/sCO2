@@ -36,10 +36,12 @@ from run_envelope_idle import HARD_FLAGS, IDLE_M, IDLE_P2, REF_GAS, T1_HOLD, T7_
 from run_sweeps import BLUE, BYP, GREY, ORANGE, STYLE, K
 
 GREEN = "#3d9a5f"
+MIN_LOAD, EXIT_LOAD = 0.25, 0.30      # generator (shaft) load / design: entry to idle below 25 % (typical OEM minimum load of steam turbines, POWER Magazine
+                                      # 'Managing minimum load'; no sCO2 value is published), return to normal above 30 % (hysteresis, provisional)
 SWEEPS = {
-    "gas_T": dict(key="T_gas", values=[350, 400, 450, 500, 550, 600, 650, 684.54, 750, 850], design=684.54, label="Gas inlet temperature (°C)",
+    "gas_T": dict(key="T_gas", values=[350, 380, 400, 410, 420, 430, 440, 450, 475, 500, 550, 600, 650, 684.54, 750, 850], design=684.54, label="Gas inlet temperature (°C)",
                   title="gas inlet temperature"),
-    "gas_flow": dict(key="gas_flow", values=[0.3, 0.4, 0.5, 0.6, 0.7, 0.85, 1.0, 1.15, 1.3], design=1.0, label="Gas flow / design", title="gas flow"),
+    "gas_flow": dict(key="gas_flow", values=[0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.7, 0.85, 1.0, 1.15, 1.3], design=1.0, label="Gas flow / design", title="gas flow"),
 }
 
 
@@ -65,13 +67,16 @@ def run_chain(job):
         r["limits tripped"] = ""
         if ok_n:
             try:
-                r["limits tripped"] = "; ".join(lim.violated(lim.record(T_C, s)))
+                r["limits tripped"] = "; ".join(m_ for m_ in lim.violated(lim.record(T_C, s)) if not m_.startswith("generator load"))
             except Exception:
                 pass
         hard = ok_n and any(s["flags"].get(k) for k in HARD_FLAGS)
+        gen = (s["W_t"] - s["W_rc"]) / cal["gen_des"] if ok_n else float("nan")      # generator load: turbine minus recompressor power (the main compressor has its own motor)
+        r["gen load (% of design)"] = gen * 100
+        low_load = ok_n and gen < MIN_LOAD
         r["hard flags"] = bool(hard)
         kw = dict(rs.point_kwargs(name, v, cyc), T_wb=cyc.T_wb_des, cool_mode="fan", hold_T1=T1_HOLD + K, hold_T7=T7_MAX + K)
-        normal_ok = ok_n and r["W_net after aux (MW)"] >= 0.0 and not hard
+        normal_ok = ok_n and r["W_net after aux (MW)"] >= 0.0 and not hard and not low_load
         si = None
         if idle_all or not normal_ok:                                  # the idle point is needed only where normal operation is not viable
             try:
@@ -86,14 +91,14 @@ def run_chain(job):
             r.update({"idle net (MW)": si["W_net_after_aux"] / 1e6, "idle T7 (C)": si["T7"] - K, "idle T1 (C)": si["T1"] - K,
                       "idle Q gas (MW)": si["Q_gas"] / 1e6, "idle N_mc": si["N_mc"], "idle MC phi*": si["mcp"]["phi_star"],
                       "idle gas bypass": si["bypass"], "idle fan factor": si["r_cool"], "idle m (kg/s)": si["m"]})
-        if ok_n and r["W_net after aux (MW)"] >= 0.0 and not hard:
+        if normal_ok:
             r["state"] = "B" if r["limits tripped"] else "A"
         else:
             r["state"] = "I" if r["idle ok"] else "C"
         r["net under logic (MW)"] = (r["W_net after aux (MW)"] if r["state"] in ("A", "B") else (r.get("idle net (MW)", np.nan) if r["state"] == "I" else np.nan))
         rows.append(r)
         print(f"  {name} {v:>7} [{sname:20s}] state {r['state']} | normal: " + (f"net {r['W_net after aux (MW)']:5.2f} MW" if ok_n else "not converged")
-              + " | idle: " + (f"{r['idle net (MW)']:5.2f} MW, T7 {r['idle T7 (C)']:5.1f} C {r['idle flags']}" if ok_i else ("not needed" if si is None and normal_ok else "not converged"))
+              + f" | gen load {r['gen load (% of design)']:5.1f} %" + " | idle: " + (f"{r['idle net (MW)']:5.2f} MW, T7 {r['idle T7 (C)']:5.1f} C {r['idle flags']}" if ok_i else ("not needed" if si is None and normal_ok else "not converged"))
               + f" | {time.time() - t0:3.0f} s", flush=True)
     return rows
 
@@ -170,10 +175,21 @@ def figure(name, df):
 
 
 def table(name, df):
-    cols = [c for c in ("x", "strategy", "state", "W_net after aux (MW)", "idle net (MW)", "net under logic (MW)", "T7 (C)", "idle T7 (C)", "T1 (C)", "limits tripped") if c in df.columns]
+    cols = [c for c in ("x", "strategy", "state", "gen load (% of design)", "W_net after aux (MW)", "idle net (MW)", "net under logic (MW)", "T7 (C)", "idle T7 (C)", "T1 (C)", "limits tripped") if c in df.columns]
     pd.set_option("display.width", 250, "display.max_columns", 30, "display.max_colwidth", 60)
     print(f"\n{name}:")
     print(df[cols].round(3).to_string(index=False))
+
+
+def switch_points(name, df):
+    """Value of the sweep variable at which the generator load crosses the entry (25 %) and exit (30 %) thresholds (linear interpolation, strategy 'fixed')."""
+    d = df[(df["strategy"] == "fixed") & df["gen load (% of design)"].notna()].sort_values("x")
+    out = []
+    for lv in (MIN_LOAD, EXIT_LOAD):
+        x, y = d["x"].to_numpy(), d["gen load (% of design)"].to_numpy() / 100.0
+        lo = np.where((y[:-1] < lv) & (y[1:] >= lv))[0]
+        out.append(f"{lv * 100:g} % at {x[lo[0]] + (lv - y[lo[0]]) * (x[lo[0] + 1] - x[lo[0]]) / (y[lo[0] + 1] - y[lo[0]]):.3f}" if len(lo) else f"{lv * 100:g} %: not crossed")
+    print(f"switch point, {name} (generator load): " + "; ".join(out))
 
 
 def main():
@@ -189,7 +205,12 @@ def main():
     cal = None
     if not a.figure_only:
         res, hs, x0 = dp.load_design()
-        cal = calibrate_idle(rs.OffDesignCycle(dp, res, hs, x0))
+        cyc0 = rs.OffDesignCycle(dp, res, hs, x0)
+        cal = calibrate_idle(cyc0)
+        s0 = rs.OffDesignCycle(dp, res, hs, x0).solve()                 # design point on a fresh model (not warm-started from the idle state): generator load reference
+        cal["gen_des"] = s0["W_t"] - s0["W_rc"]
+        print(f"generator reference (turbine minus recompressor power at design): {cal['gen_des'] / 1e6:.2f} MW; idle entry below {MIN_LOAD * 100:g} % "
+              f"({MIN_LOAD * cal['gen_des'] / 1e6:.2f} MW), return above {EXIT_LOAD * 100:g} %", flush=True)
         print(f"idle settings calibrated at gas {REF_GAS[0]:g} C, flow {REF_GAS[1]:g}: N_mc {cal['N']:.3f}, fan factor {cal['rc']:.3f} "
               f"(CO2 flow {cal['m']:.1f} kg/s, T1 {cal['T1']:.1f} C, net {cal['W']:+.2f} MW); frozen for all other points  [{time.time() - t0:.0f} s]", flush=True)
     for nm in (["gas_T", "gas_flow"] if a.sweep == "all" else [a.sweep]):
@@ -201,6 +222,7 @@ def main():
             strategies = [t.strip() for t in a.strategies.split(",")] if a.strategies != "all" else ["fixed", BYP]
             df = run_sweep(nm, strategies, values, a.workers, cal, a.idle_all)
         table(nm, df)
+        switch_points(nm, df)
         figure(nm, df)
     print(f"\nTotal time {time.time() - t0:.0f} s")
 
