@@ -97,6 +97,9 @@ class OffDesignCycle:
             c[KEY[name]] = u[k]
         if not (0.02 < x < 0.9) or m <= 1.0:
             raise ValueError("unknown out of range")
+        rc_off = c.get("rc_off", False)                                   # recompressor stopped (idle): all the flow goes through the main compressor
+        if rc_off:
+            x = 0.0
         mc_f, rc_f = (1.0 - x) * m, x * m
         f_b = c.get("cbp", 0.0)                                           # cooler bypass: fraction of the main compressor flow that skips the cooler
         if not (-1e-9 <= f_b < 0.97):
@@ -124,8 +127,12 @@ class OffDesignCycle:
         _t = time.perf_counter()
         # recompressor
         s10 = cmp_.state_hp(st10["h"], st10["p"])
-        rcp_ = self.rc.operate(s10, rc_f, c["N_rc"] * self.rc.N_des)
-        st4 = rcp_["state_out"]
+        if rc_off:
+            rcp_ = {"w": 0.0, "power": 0.0, "surge": False, "outside": False, "stage": [{"phi_star": float("nan")}]}
+            st4 = st3
+        else:
+            rcp_ = self.rc.operate(s10, rc_f, c["N_rc"] * self.rc.N_des)
+            st4 = rcp_["state_out"]
         h5 = (1.0 - x) * st3["h"] + x * st4["h"]
         p5 = st3["p"]
         self._t("recompressor", _t)
@@ -142,10 +149,17 @@ class OffDesignCycle:
         self._t("heater", _t)
         _t = time.perf_counter()
         # turbine
-        tb = self.turbine.expand(st7["T"], st7["p"], p8)
+        idle = bool(c.get("idle"))                                        # idle (hot standby): turbine isolated, all flow through the bypass valve
+        if idle:
+            # isenthalpic throttling valve from the heater outlet (p7) to the turbine outlet pressure (p8); the turbine passes no flow and
+            # delivers no work (its shaft is held by the generator, accounted for in the idle power as zero here)
+            tb = {"m": 0.0, "w": 0.0, "power": 0.0, "eta": float("nan"), "nu": float("nan"), "nu_ok": True, "h_out": st7["h"]}
+        else:
+            tb = self.turbine.expand(st7["T"], st7["p"], p8)
         self._t("turbine", _t)
-        res = np.array([(tb["m"] - m) / self.m0,
-                        (st4["p"] - st3["p"]) / 1e4,
+        res = np.array([((st2["p"] - c["hold_p2"]) / 1e5) if idle else (tb["m"] - m) / self.m0,      # idle: HP pressure set (sliding pressure) in place of the turbine capacity
+                        (u[1] - self.x0) if rc_off else (st4["p"] - st3["p"]) / 1e4,       # rc_off: x is not used, pinned so that the system stays square
+                        
                         (tb["h_out"] - h8) / 1e4,
                         (htr["hot_out"]["h"] - h9) / 1e4,
                         (htr["hot_out"]["p"] - p9) / 1e3,
@@ -158,21 +172,28 @@ class OffDesignCycle:
             elif name == "r_cool":
                 extra.append((cool["T1"] - c["hold_T1"]) / 10.0)
             elif name == "N_mc":
-                extra.append((st2["p"] - c["hold_p2"]) / 1e5)
+                extra.append(((m - c["hold_m"]) / self.m0) if idle else (st2["p"] - c["hold_p2"]) / 1e5)     # idle: CO2 flow set by the main compressor speed
             elif name == "cbp":
                 extra.append((st1["T"] - c["hold_T1"]) / 10.0)
             elif name == "N_rc":
                 extra.append((x - c["hold_x"]) / 0.01)
         res = np.concatenate([res, extra])
-        info = {"m": m, "x": x, "bypass": c["bypass"], "cbp": f_b, "r_cool": c["r_cool"], "N_mc": c["N_mc"], "N_rc": c["N_rc"], "cool": cool, "mcp": mcp, "rcp": rcp_, "ltr": ltr, "htr": htr, "hr": hr, "tb": tb,
+        info = {"m": m, "x": x, "bypass": c["bypass"], "cbp": f_b, "r_cool": c["r_cool"], "N_mc": c["N_mc"], "N_rc": c["N_rc"], "cool": cool, "mcp": mcp, "rcp": rcp_, "ltr": ltr, "htr": htr, "hr": hr, "tb": tb, "idle": idle,
                 "st": {1: st1, 2: st2, 3: st3, 4: st4, 5: {"h": h5, "p": p5}, 6: st6, 7: st7, 8: {"h": h8, "p": p8},
                        9: {"h": h9, "p": p9}, 10: st10}, "residual": res}
         return res, info
 
     def solve(self, T_gas=None, m_gas=None, T_wb=None, N_mc=1.0, N_rc=1.0, r_cool=1.0, bypass=0.0, p1=None,
               hold_T7=None, hold_T1=None, hold_p2=None, hold_x=None, r_bounds=(0.3, 1.3), bypass_bounds=(0.0, 0.9), N_bounds=(0.6, 1.0), N_rc_bounds=(0.6, 1.2),
-              guess=None, tol=1e-8, maxfev=120, cool_mode="both", r_water=None, t1_control="fan", cbp0=None, cbp=0.0, verbose=False):
+              guess=None, tol=1e-8, maxfev=120, cool_mode="both", r_water=None, t1_control="fan", cbp0=None, cbp=0.0, hold_m=None, rc_off=False, idle=False, verbose=False):
         """Operating point. cool_mode 'both': r_cool scales water and tower air together; 'fan': r_cool scales the tower air flow (fan speed) only, water at design flow. r_water (optional) sets the cooling water flow as a ratio of design flow, whatever cool_mode is. t1_control (with hold_T1): 'fan' = fan speed (r_cool); 'bypass' = cooler bypass only (fan stays at r_cool; cbp0 = optional first guess of the bypass fraction, which skips the uncontrolled first solve); cbp = fixed cooler bypass fraction when it is not controlled; 'fan+bypass' = fan speed down to its lower bound r_bounds[0], then the cooler bypass (cbp = fraction of the main compressor flow that skips the cooler and is mixed back before the compressor). Speeds N_mc, N_rc are ratios of the design speed.
+        IDLE with frozen settings: idle=True with hold_p2 (and rc_off) and N_mc, r_cool given as inputs (no hold_m, no hold_T1): only the loop is
+          solved (7 unknowns, plus the gas bypass if T7 would exceed hold_T7); the valve holds p2, the CO2 flow and T1 float.
+        IDLE (hot standby) by setpoints: hold_m (ratio of the design CO2 flow) together with hold_p2 (Pa) selects the idle state. The turbine is isolated
+          and all the flow goes through an isenthalpic bypass valve from p7 to p8 (valve flow coefficient is reported); the main compressor
+          speed N_mc is solved to give the CO2 flow hold_m*m_design, and the valve opening gives p2 = hold_p2 (sliding pressure). The
+          rc_off=True stops the recompressor (x = 0: the whole flow goes through the main compressor and the LTR), otherwise it stays at design speed (N_rc) and x floats; hold_T7 (gas bypass) still limits T7. If N_mc reaches its bound it is fixed
+          there and the CO2 flow floats (reported in at_bound).
         Controls (all optional, solved together with the cycle as extra unknowns, each within its bounds):
           hold_T7 (K)  : gas bypass, used only if T7 would otherwise exceed this value;
           hold_T1 (K)  : cooler flow factor (water and tower air at constant L/G);
@@ -183,13 +204,24 @@ class OffDesignCycle:
         Returns a dictionary of results (converged flag, residuals, states, flows, powers, heat input, stack temperature, flags)."""
         c = {"T_gas": self.T_gas_des if T_gas is None else T_gas, "m_gas": self.m_gas_des if m_gas is None else m_gas,
              "T_wb": self.T_wb_des if T_wb is None else T_wb, "N_mc": N_mc, "N_rc": N_rc, "r_cool": r_cool,
-             "bypass": bypass, "p1": self.p1_des if p1 is None else p1, "hold_T7": hold_T7, "hold_T1": hold_T1, "hold_p2": hold_p2, "hold_x": hold_x, "fan_only": cool_mode == "fan", "r_water": r_water, "cbp": cbp}
+             "bypass": bypass, "p1": self.p1_des if p1 is None else p1, "hold_T7": hold_T7, "hold_T1": hold_T1, "hold_p2": hold_p2, "hold_x": hold_x, "fan_only": cool_mode == "fan", "r_water": r_water, "cbp": cbp, "hold_m": None if hold_m is None else hold_m * self.m0, "rc_off": rc_off, "idle": bool(idle) or hold_m is not None}
         bounds = {"bypass": bypass_bounds, "r_cool": r_bounds, "N_mc": N_bounds, "cbp": (0.0, 0.95), "N_rc": N_rc_bounds}
         g = (self.last_u if guess is None else np.asarray(guess, float))[:7]
         t0 = time.time()
         self.n_eval = 0
         active, fixed = [], []
-        if hold_x is not None:                                                         # free-speed recompressor: start directly with N_rc as an unknown
+        idle = bool(idle) or hold_m is not None
+        if hold_m is None and idle:                                                    # idle with FROZEN settings: N_mc and the fan factor are inputs, only the loop is solved
+            if hold_p2 is None:
+                raise ValueError("idle mode needs hold_p2 (the HP pressure)")
+            sol = self._run(c, g, (), tol, verbose, maxfev)
+        elif hold_m is not None:                                                         # idle: start directly with N_mc as an unknown (flow target)
+            if hold_p2 is None:
+                raise ValueError("idle mode needs hold_p2 (the HP pressure)")
+            sol = self._run(c, g, ("N_mc",), tol, verbose, maxfev)
+            if sol["converged"]:
+                active.append("N_mc")
+        elif hold_x is not None:                                                         # free-speed recompressor: start directly with N_rc as an unknown
             sol = self._run(c, g, ("N_rc",), tol, verbose, maxfev)
             if sol["converged"]:
                 active.append("N_rc")
@@ -228,7 +260,7 @@ class OffDesignCycle:
             nest = (t1_control == "fan" and hold_T7 is None and hold_p2 is None and hold_x is None and not active)
             use_r = True
             if sol["T1"] > hold_T1 + 0.01:                      # T1 too high: is the largest cooler flow enough?
-                probe = self._run(dict(c, r_cool=r_bounds[1]), sol["u"][:7], tuple(n for n in active if n == "N_rc"), tol, verbose, maxfev)
+                probe = self._run(dict(c, r_cool=r_bounds[1]), sol["u"][:7], tuple(n for n in active if n == "N_rc" or (hold_m is not None and n == "N_mc")), tol, verbose, maxfev)
                 if probe["converged"] and probe["T1"] > hold_T1:
                     c["r_cool"], sol = r_bounds[1], probe       # no: fix the flow at its limit, T1 floats
                     fixed.append("r_cool")
@@ -241,7 +273,7 @@ class OffDesignCycle:
                         fixed.append("r_cool")
                 else:
                     active.append("r_cool")
-        if hold_p2 is not None and sol["p2"] > hold_p2 + 1e3:
+        if hold_p2 is not None and not idle and sol["p2"] > hold_p2 + 1e3:
             active.append("N_mc")
         if hold_T7 is not None and sol["T7"] > hold_T7 + 0.05 and "bypass" not in active:
             active.append("bypass")
@@ -363,6 +395,9 @@ class OffDesignCycle:
         info["T1"], info["T7"] = info["st"][1]["T"], info["st"][7]["T"]
         info["p2"], info["p7"], info["p8"] = info["st"][2]["p"], info["st"][7]["p"], info["st"][8]["p"]
         info["T_stack"] = hr["T_stack"]
+        if info["idle"]:                                           # bypass valve: pressure drop, outlet temperature, flow coefficient m / sqrt(rho dp)
+            s7, dpv = info["st"][7], info["p7"] - info["p8"]
+            info["valve"] = {"dp": dpv, "T_out": cmp_.state_hp(s7["h"], info["p8"])["T"], "Kv": m / float(np.sqrt(s7["rho"] * dpv)) if dpv > 0 else float("nan")}
         info["flags"] = {"MC surge": mcp["surge"], "MC outside map": mcp["outside"], "RC surge": rcp_["surge"],
                          "RC outside map": rcp_["outside"], "pressure above limit": bool(info["p2"] > self.dp.P_MAX * 1.0005),
                          "LTR Re outside": info["ltr"]["n_outside_Re"], "HTR Re outside": info["htr"]["n_outside_Re"],
