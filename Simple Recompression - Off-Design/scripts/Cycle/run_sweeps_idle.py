@@ -7,7 +7,7 @@ stopped, p2 14 MPa held by the valve, T7 limited to 560 C; main compressor speed
   A normal | B degraded (net after auxiliaries >= 0 but a provisional limit reached, run_gas_T_limits.py) |
   I idle (normal point not converged, net after auxiliaries < 0 or a compressor flag, and the idle point holds) | C none (neither holds)
 'net under logic' = net after auxiliaries in A and B, the idle draw (negative) in I. The idle region is shaded in the figure.
-Output: tables/cycle_sweep_<name>_idle.csv (rows merge, runs accumulate) and figures/cycle_sweep_<name>_idle.png (refreshed on every run);
+Output: tables/cycle_sweep_<name>_idle.csv (rows merge, runs accumulate), figures/cycle_sweep_<name>_idle.png and figures/cycle_sweep_<name>_machines.png (compressor and turbine charts; both refreshed on every run);\nthe gas_T sweep runs the 'T7 held' strategy only at and above the design gas temperature (below it the bypass never opens and the results equal 'fixed');
 the committed tables and figures of run_sweeps.py are not touched.
 Run from the repository folder:
   python "Simple Recompression - Off-Design/scripts/Cycle/run_sweeps_idle.py" --sweep all --workers 4
@@ -70,6 +70,28 @@ def run_chain(job):
                 r["limits tripped"] = "; ".join(m_ for m_ in lim.violated(lim.record(T_C, s)) if not m_.startswith("generator load"))
             except Exception:
                 pass
+        if ok_n:                                                       # compressor and turbine indicators for the machine charts
+            r["MC phi*"] = s["mcp"]["phi_star"]
+            r["RC phi* (min stage)"] = min(a_["phi_star"] for a_ in s["rcp"]["stage"]) if s["x"] > 1e-6 else float("nan")
+            r["MC overload"] = int(bool(s["mcp"].get("overload", 0)))
+            r["RC overload"] = int(bool(s["rcp"].get("overload", 0)))
+            for k_, v_ in s["tb"].items():
+                if isinstance(v_, (int, float, np.integer, np.floating)) and not isinstance(v_, bool):
+                    r[f"TUR_{k_}"] = float(v_)
+            for k_ in ("eta", "pr"):
+                for tag_, res_ in (("MC", s["mcp"]), ("RC", s["rcp"])):
+                    if isinstance(res_.get(k_), (int, float, np.floating)):
+                        r[f"{tag_}_{k_}"] = float(res_[k_])
+            try:                                                       # derived turbine indicators (as in run_gas_T_limits.py)
+                r["TUR_loading"] = s["tb"]["eta"] / (2.0 * s["tb"]["nu"] ** 2)
+                from CoolProp.CoolProp import PropsSI
+                s7_ = PropsSI("S", "T", s["T7"], "P", s["p7"], "CO2")
+                r["TUR_Mach0"] = s["tb"]["Cs"] / PropsSI("A", "P", s["p7"] / s["tb"]["beta"], "S", s7_, "CO2")
+            except Exception:
+                pass
+            r["W_turbine (MW)"] = s["W_t"] / 1e6
+            r["W_MC (MW)"] = s["W_mc"] / 1e6
+            r["W_RC (MW)"] = s["W_rc"] / 1e6
         hard = ok_n and any(s["flags"].get(k) for k in HARD_FLAGS)
         gen = (s["W_t"] - s["W_rc"]) / cal["gen_des"] if ok_n else float("nan")      # generator load: turbine minus recompressor power (the main compressor has its own motor)
         r["gen load (% of design)"] = gen * 100
@@ -78,7 +100,8 @@ def run_chain(job):
         kw = dict(rs.point_kwargs(name, v, cyc), T_wb=cyc.T_wb_des, cool_mode="fan", hold_T1=T1_HOLD + K, hold_T7=T7_MAX + K)
         normal_ok = ok_n and r["W_net after aux (MW)"] >= 0.0 and not hard and not low_load
         si = None
-        if idle_all or not normal_ok:                                  # the idle point is needed only where normal operation is not viable
+        above_design = v > SWEEPS[name]["design"] + 1e-9                # idle is never considered above the design gas temperature / flow
+        if idle_all or (not normal_ok and not above_design):           # the idle point is needed only where normal operation is not viable (below design)
             try:
                 si = idle_point_frozen(cyc, kw, cal, mem)
             except Exception:
@@ -107,7 +130,12 @@ def run_sweep(name, strategies, values, workers, cal, idle_all=False):
     sw = SWEEPS[name]
     jobs = []
     for sname in strategies:
-        for side in (sorted([v for v in values if v <= sw["design"]], reverse=True), sorted([v for v in values if v > sw["design"]])):
+        below = sorted([v for v in values if v <= sw["design"]], reverse=True)
+        above = sorted([v for v in values if v > sw["design"]])
+        if name == "gas_T" and sname == BYP:                           # the gas bypass never opens below the design gas temperature: results equal 'fixed', not run
+            below = []
+            above = sorted([v for v in values if v >= sw["design"]])
+        for side in (below, above):
             if side:
                 jobs.append((name, sname, side, idle_all, cal))
     print(f"  {len(jobs)} chains on {min(workers, len(jobs))} worker(s)", flush=True)
@@ -125,6 +153,8 @@ def run_sweep(name, strategies, values, workers, cal, idle_all=False):
         old = pd.read_csv(path)
         key = set(zip(new["strategy"], new["x"].round(6)))
         old = old[[(s, round(v, 6)) not in key for s, v in zip(old["strategy"], old["x"])]]
+        if name == "gas_T":                                            # drop the old 'T7 held' rows below the design gas temperature (no longer run, equal 'fixed')
+            old = old[~((old["strategy"] == BYP) & (old["x"] < sw["design"] - 1e-6))]
         new = pd.concat([old, new], ignore_index=True)
     df = new.sort_values(["strategy", "x"])
     df.round(5).to_csv(path, index=False, encoding="utf-8-sig")
@@ -172,6 +202,88 @@ def figure(name, df):
     fig.savefig(dp.FIGURES / f"cycle_sweep_{name}_idle.png", dpi=170)
     plt.close(fig)
     print(f"Saved: {dp.TABLES / f'cycle_sweep_{name}_idle.csv'} and {dp.FIGURES / f'cycle_sweep_{name}_idle.png'}")
+
+
+def machines_figure(name, df):
+    """Compressor and turbine charts (15 panels). Flow coefficients are shown relative to their design-point values (rows at the design value of the sweep
+    variable, strategy 'fixed'); lines: surge 0.76, surge plus the required 10 % flow margin 0.83, choke 1.38 (compressor.py notes: surge at phi* of about 0.76
+    of design at design speed, choke at about 1.38 of design). p1 is 7.7 MPa in these sweeps (pressure ratio = p2 / 7.7). Turbine flow parameter =
+    m sqrt(T7) / p7 (nozzle capacity), shown relative to design. The normal solution is drawn in the idle region too (green) for reference; it is not operated there."""
+    sw = SWEEPS[name]
+    P1 = 7.7
+    xs_all = df["x"].unique()
+    df = df.copy()
+    df["MC pressure ratio"] = df["p2 (MPa)"] / P1
+    df["TUR flow parameter"] = df["m (kg/s)"] * np.sqrt(df["T7 (C)"] + K) / df["p7 (MPa)"]
+    dsg = df[(df["strategy"] == "fixed") & (abs(df["x"] - sw["design"]) < 1e-6)]
+    def des(col):
+        return float(dsg[col].iloc[0]) if col in df.columns and len(dsg) and np.isfinite(dsg[col].iloc[0]) else None
+    fig, ax = plt.subplots(3, 5, figsize=(26, 13))
+    A = ax.ravel()
+    # (column, title, divide by design value, reference lines)
+    lines_phi = ((0.76, "surge", "#cc3333"), (0.83, "surge + 10 % margin", ORANGE), (1.38, "choke", "#cc3333"))
+    panels = [("MC phi*", "Main compressor flow coefficient φ* / design", True, lines_phi), ("RC phi* (min stage)", "Recompressor flow coefficient φ* / design (lowest stage)", True, lines_phi),
+              ("MC_eta", "Main compressor isentropic efficiency", False, ()), ("RC_eta", "Recompressor isentropic efficiency", False, ()),
+              ("MC pressure ratio", "Main compressor pressure ratio p$_2$/p$_1$", False, ()),
+              ("TUR_eta", "Turbine isentropic efficiency", False, ()), ("TUR_nu", "Turbine velocity ratio U/C$_0$", False, ()),
+              ("TUR_Mach0", "Nozzle Mach number (upper bound)", False, ()), ("TUR_loading", "Turbine blade loading ψ = w/U$^2$", False, ()),
+              ("TUR_beta", "Turbine expansion ratio p$_7$/p$_8$", False, ())]
+    def finish(a, lab, xlab=None):
+        shade_idle(a, df, xs_all) if xlab is None else None
+        if xlab is None:
+            a.axvline(sw["design"], color=GREY, lw=0.8, ls="--")
+        a.set_xlabel(xlab or sw["label"]); a.set_title(lab, fontsize=10); a.grid(alpha=0.3)
+        for sp in ("top", "right"):
+            a.spines[sp].set_visible(False)
+        if not a.lines:
+            a.text(0.5, 0.5, "not recorded", transform=a.transAxes, ha="center", color=GREY)
+    for a, (col, lab, is_phi, refs) in zip(A, panels):
+        for sname, (c, mk, ls) in STYLE.items():
+            d = df[(df["strategy"] == sname) & df["converged"].astype(bool)]
+            if col not in d.columns or d[col].notna().sum() == 0:
+                continue
+            y = d[col] / des(col) if is_phi and des(col) else d[col]
+            a.plot(d["x"], y, color=c, marker=mk, ls=ls, ms=5, lw=1.8, label=sname)
+        for lv, tx, cc in refs:
+            a.axhline(lv, color=cc, lw=0.9, ls=":")
+            a.text(a.get_xlim()[0], lv, f" {tx}", fontsize=8, va="bottom", color=cc)
+        finish(a, lab)
+    # compressor operating track: pressure ratio against flow coefficient (relative to design)
+    a = A[10]
+    for sname, (c, mk, ls) in STYLE.items():
+        d = df[(df["strategy"] == sname) & df["converged"].astype(bool)].sort_values("x")
+        if "MC phi*" in d.columns and des("MC phi*") and d["MC phi*"].notna().any():
+            a.plot(d["MC phi*"] / des("MC phi*"), d["MC pressure ratio"], color=c, marker=mk, ls=ls, ms=5, lw=1.5, label=sname)
+    for lv, tx, cc in lines_phi:
+        a.axvline(lv, color=cc, lw=0.9, ls=":")
+        a.text(lv, a.get_ylim()[1], f" {tx}", fontsize=8, va="top", rotation=90, color=cc)
+    a.set_ylabel("p$_2$/p$_1$")
+    finish(a, "Main compressor operating track", "Main compressor φ* / design")
+    # turbine capacity: flow parameter relative to design
+    a = A[11]
+    for sname, (c, mk, ls) in STYLE.items():
+        d = df[(df["strategy"] == sname) & df["converged"].astype(bool)]
+        if des("TUR flow parameter"):
+            a.plot(d["x"], d["TUR flow parameter"] / des("TUR flow parameter"), color=c, marker=mk, ls=ls, ms=5, lw=1.8, label=sname)
+    finish(a, "Turbine flow parameter m√T$_7$/p$_7$ / design (nozzle capacity)")
+    # powers (strategy 'fixed')
+    a = A[12]
+    d = df[(df["strategy"] == "fixed") & df["converged"].astype(bool)].sort_values("x")
+    for col, lab_, cc in (("W_turbine (MW)", "Turbine", BLUE), ("W_MC (MW)", "Main compressor", ORANGE), ("W_RC (MW)", "Recompressor", GREEN)):
+        if col in d.columns:
+            a.plot(d["x"], d[col], color=cc, marker="o", ms=4, lw=1.8, label=lab_)
+    a.set_ylabel("MW")
+    a.legend(frameon=False, fontsize=8)
+    finish(a, "Shaft powers, normal operation ('fixed')")
+    for a in A[13:]:
+        a.axis("off")
+    A[0].plot([], [], color=GREEN, alpha=0.4, lw=8, label="idle region (normal solution shown for reference)")
+    A[0].legend(frameon=False, fontsize=8)
+    fig.suptitle(f"Compressors and turbine, sweep of {sw['title']} (wet bulb 20 °C; dashed vertical line = design)", fontsize=11)
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.savefig(dp.FIGURES / f"cycle_sweep_{name}_machines.png", dpi=150)
+    plt.close(fig)
+    print(f"Saved: {dp.FIGURES / f'cycle_sweep_{name}_machines.png'}")
 
 
 def table(name, df):
@@ -224,6 +336,7 @@ def main():
         table(nm, df)
         switch_points(nm, df)
         figure(nm, df)
+        machines_figure(nm, df)
     print(f"\nTotal time {time.time() - t0:.0f} s")
 
 
