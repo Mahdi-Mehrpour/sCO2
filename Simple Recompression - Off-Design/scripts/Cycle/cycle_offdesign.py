@@ -184,7 +184,7 @@ class OffDesignCycle:
         return res, info
 
     def solve(self, T_gas=None, m_gas=None, T_wb=None, N_mc=1.0, N_rc=1.0, r_cool=1.0, bypass=0.0, p1=None,
-              hold_T7=None, hold_T1=None, hold_p2=None, hold_x=None, r_bounds=(0.3, 1.3), bypass_bounds=(0.0, 0.9), N_bounds=(0.6, 1.0), N_rc_bounds=(0.6, 1.2),
+              hold_T7=None, hold_T1=None, hold_p2=None, hold_x=None, r_bounds=(0.3, 1.0), bypass_bounds=(0.0, 0.9), N_bounds=(0.6, 1.0), N_rc_bounds=(0.6, 1.2),
               guess=None, tol=1e-8, maxfev=120, cool_mode="both", r_water=None, t1_control="fan", cbp0=None, cbp=0.0, hold_m=None, rc_off=False, idle=False, verbose=False):
         """Operating point. cool_mode 'both': r_cool scales water and tower air together; 'fan': r_cool scales the tower air flow (fan speed) only, water at design flow. r_water (optional) sets the cooling water flow as a ratio of design flow, whatever cool_mode is. t1_control (with hold_T1): 'fan' = fan speed (r_cool); 'bypass' = cooler bypass only (fan stays at r_cool; cbp0 = optional first guess of the bypass fraction, which skips the uncontrolled first solve); cbp = fixed cooler bypass fraction when it is not controlled; 'fan+bypass' = fan speed down to its lower bound r_bounds[0], then the cooler bypass (cbp = fraction of the main compressor flow that skips the cooler and is mixed back before the compressor). Speeds N_mc, N_rc are ratios of the design speed.
         IDLE with frozen settings: idle=True with hold_p2 (and rc_off) and N_mc, r_cool given as inputs (no hold_m, no hold_T1): only the loop is
