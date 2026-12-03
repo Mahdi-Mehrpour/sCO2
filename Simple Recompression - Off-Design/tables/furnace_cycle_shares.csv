@@ -1,0 +1,2 @@
+﻿cycle duration (min),time share A (%),time share B (%),time share I (%),time share C (%),idle entries,"min generator load, always normal (%)","time below min load, always normal (%)",design net power (MW),min load,exit load,min idle (min)
+40.0,27.1605,54.321,18.5185,0.0,1,-20.354,18.5185,7.276,0.25,0.3,1.0
