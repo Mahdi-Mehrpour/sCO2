@@ -1,8 +1,9 @@
 """Cycle performance over one furnace cycle: the measured EAF off-gas profile (gas temperature and flow) with the idle logic.
 
-Gas profile: Dal Magro (2017), Fig. 3.40, the 40-min reference cycle, digitised by eye (temperature about +-30 C, flow about +-0.2e5 Nm3/h). The flow
-in 1e5 Nm3/h is converted with the design basis (1.34e5 Nm3/h = 48.389 kg/s, so the flow ratio is F / 1.34); the digitised time means are 681 C and
-1.42e5 Nm3/h (1.06 of the design flow). The cycle is not exactly periodic (it starts at 350 C and ends at 400 C).
+Gas profile (default since 5 Dec 2026): Dal Magro (2017), Fig. 3.40, the 40-min reference cycle, read from the pixels of the original figure as 0.5 min window
+means (profile_extracted_0p5min.csv, same folder as this script; 81 points; mean about 692 C and 1.36e5 Nm3/h, flow ratio mean 1.01). The flow in 1e5 Nm3/h
+is converted with the design basis (1.34e5 Nm3/h = 48.389 kg/s, so the flow ratio is F / 1.34). The cycle is not exactly periodic (it starts at 336 C and ends at
+407 C). The earlier profile digitised by eye (means 681 C and 1.42e5 Nm3/h, with errors in the flow dips) is SUPERSEDED and only available with --by-eye.
 Model: QUASI-STEADY, i.e. at every time step the steady off-design cycle is solved for the gas of that moment (no heater thermal inertia yet:
 the heater responds in 80-430 s, which is long against the gas fluctuations, so the results are the quasi-steady upper bound of the gas-following
 ability). Normal operation = the strategy 'T7 held (gas bypass)' of the sweeps, wet bulb 20 C, fan and water at design, T1 uncontrolled.
@@ -17,7 +18,7 @@ normal operation is kept and idle is not evaluated. The state logic is then appl
 Energy = integral of net power after auxiliaries under the logic (in idle without a solved idle point: the calibrated constant idle draw).
 Output: tables/furnace_cycle_timeseries.csv, furnace_cycle_summary.csv, furnace_cycle_shares.csv, furnace_cycle_margins.csv (compressor flow-coefficient margins,
 turbine efficiency, gas bypass, heat accounting and cycle-average efficiency in normal operation), furnace_cycle_limits.csv (time at each warning limit),
-furnace_cycle_sensitivity.csv (entry 20/25/30 %, return 30/35 %, dwell 0.5/1/2 min, re-applied without new solves), figures/furnace_cycle.png (11 panels).
+furnace_cycle_sensitivity.csv (entry 20/25/30 %, return 30/35 %, dwell 0.5/1/2 min, re-applied without new solves), figures/furnace_cycle.png (12 panels; file names get the tag, default _px).
 Also recorded: heater, LTR and HTR minimum temperature differences (pinch); the gas-side heat balance (gas heat above 25 C, heat to the CO2, heat left in the
 stack, estimate of the heat not taken because of the gas bypass, cooler heat rejection, electric energy, closure check) and the idle main compressor flow
 coefficient (margin in idle). --tag adds a suffix to all output files (for example --dt 1.0 --tag _dt1 for the time-step check, so that the main files are kept). --profile file.csv replaces the gas profile (columns t_min, gas_T_C, gas_flow_1e5Nm3h).
@@ -54,6 +55,8 @@ F_DESIGN = 1.34                      # 1e5 Nm3/h, design gas flow (48.389 kg/s)
 T_CP_PEAK = 32.9                     # C, cp peak at 7.7 MPa (T1 margin reference)
 T_REF_K = 298.15                     # K, reference temperature of the gas heat balance (heat available above 25 C)
 TAG = ""                             # suffix of the output files (--tag)
+PROFILE_LABEL = "digitised by eye"   # description of the gas profile in the figure (set in main)
+DEFAULT_PROFILE = "profile_extracted_0p5min.csv"   # default gas profile (pixel extraction), looked for next to this script
 
 
 def side(name):
@@ -352,7 +355,7 @@ def figure(d, dt, min_load, exit_load):
     a2.spines["top"].set_visible(False)
     h1, l1 = a.get_legend_handles_labels(); h2, l2 = a2.get_legend_handles_labels()
     a.legend(h1 + h2, l1 + l2, frameon=False, fontsize=8)
-    deco(a, "Gas profile (Dal Magro 2017, digitised); green = idle", "Gas temperature (°C)")
+    deco(a, f"Gas profile (Dal Magro 2017, {PROFILE_LABEL}); green = idle", "Gas temperature (°C)")
     a = ax[0, 1]
     a.plot(t, d["n net (MW)"], color=GREY, lw=1.2, ls=":", label="normal operation (if it were run)")
     a.plot(t, d["net logic (MW)"], color=BLUE, lw=2.0, label="controlled (idle logic)")
@@ -487,8 +490,9 @@ def main():
     ap.add_argument("--min-load", type=float, default=0.25)
     ap.add_argument("--exit-load", type=float, default=0.30)
     ap.add_argument("--min-idle", type=float, default=1.0, help="minimum time in idle before returning to normal (min)")
-    ap.add_argument("--profile", default="", help="csv with t_min, gas_T_C, gas_flow_1e5Nm3h instead of the profile digitised by eye")
-    ap.add_argument("--tag", default="", help="suffix for all output files, e.g. _dt1")
+    ap.add_argument("--profile", default=DEFAULT_PROFILE, help=f"csv with t_min, gas_T_C, gas_flow_1e5Nm3h (default {DEFAULT_PROFILE}, pixel-extracted profile)")
+    ap.add_argument("--by-eye", action="store_true", help="use the superseded profile digitised by eye instead (tag default _byeye)")
+    ap.add_argument("--tag", default=None, help="suffix for all output files, e.g. _dt1 (default: _px for the default profile, _byeye for --by-eye, none for another --profile)")
     ap.add_argument("--logic-only", action="store_true", help="re-apply the state logic to the stored time series")
     a = ap.parse_args()
     for st_ in (sys.stdout, sys.stderr):                                # the Windows console code page cannot print the delta of the warning texts
@@ -496,8 +500,16 @@ def main():
             st_.reconfigure(errors="replace")
         except Exception:
             pass
-    global TAG, CSV_TS, CSV_SUM, PNG
+    global TAG, CSV_TS, CSV_SUM, PNG, PROFILE_LABEL
+    if a.by_eye:
+        a.profile = ""
+    elif a.profile and not Path(a.profile).exists() and (HERE / a.profile).exists():
+        a.profile = str(HERE / a.profile)              # default profile sits next to the script
+    if a.tag is None:
+        a.tag = "_byeye" if a.by_eye else ("_px" if Path(a.profile).name == DEFAULT_PROFILE else "")
     TAG = a.tag
+    if a.profile:
+        PROFILE_LABEL = f"from the figure pixels, {Path(a.profile).name}"
     CSV_TS, CSV_SUM, PNG = (dp.TABLES / f"furnace_cycle_timeseries{TAG}.csv", dp.TABLES / f"furnace_cycle_summary{TAG}.csv", dp.FIGURES / f"furnace_cycle{TAG}.png")
     t0 = time.time()
     if a.logic_only:
@@ -518,6 +530,7 @@ def main():
     print(f"idle settings calibrated at gas {REF_GAS[0]:g} C, flow {REF_GAS[1]:g}: N_mc {cal['N']:.3f}, fan factor {cal['rc']:.3f}, net {cal['W']:+.2f} MW; "
           f"generator reference {cal['gen_des'] / 1e6:.2f} MW  [{time.time() - t0:.0f} s]", flush=True)
     t, T, f = profile(a.dt, a.profile or None)
+    print(f"profile source: {a.profile or 'digitised by eye (EAF_REF_T, EAF_REF_F)'}")
     print(f"profile: {len(t)} steps of {a.dt} min; mean gas {T.mean():.0f} C, mean flow ratio {f.mean():.2f}, max flow ratio {f.max():.2f}", flush=True)
     blocks = np.array_split(np.arange(len(t)), min(a.workers, len(t)))
     jobs = [(k, t[b], T[b], f[b], cal) for k, b in enumerate(blocks)]
