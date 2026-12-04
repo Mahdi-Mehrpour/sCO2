@@ -7,7 +7,7 @@ Scenarios (one chain each, run in parallel; every point starts from the previous
 Proposed control = fan speed up to 20 C, inventory control above 20 C (they meet at the design point).
 Outputs (new files; the old wet-bulb files are not touched):
   tables/wet_bulb_study.csv          every point of every scenario
-  figures/wet_bulb_study.png         net power, efficiency, T1, p1/p2, CO2 flow, fan factor and auxiliary power
+  figures/wet_bulb_study.png         net power, efficiency, T1, p1, CO2 flow, auxiliary power with fan factor
   figures/wet_bulb_margins.png       T1 above the pseudo-critical temperature, compressor inlet density, cooler minimum dT, main compressor phi*
 Run from the repository folder:
   python "Simple Recompression - Off-Design/scripts/Cycle/run_wet_bulb_study.py"
@@ -127,52 +127,57 @@ def figures(df):
     df = add_density(df)
     df.to_csv(CSV, index=False)
     ok = df[df["converged"] == True]  # noqa: E712
-    def line(a, scn, col, color, lab, wb_min=None, wb_max=None, ls="-"):
+    def line(a, scn, col, color, lab, wb_min=None, wb_max=None, ls="-", marker="o", ms=4, lw=1.8):
         d = ok[ok["scenario"] == scn].sort_values("T_wb (C)")
         if wb_min is not None:
             d = d[d["T_wb (C)"] >= wb_min]
         if wb_max is not None:
             d = d[d["T_wb (C)"] <= wb_max]
         if len(d):
-            a.plot(d["T_wb (C)"], d[col], ls, color=color, marker="o", ms=4, lw=1.8, label=lab)
-    def proposed(a, col):
-        line(a, "fan speed", col, BLUE, "Fan speed, T1 held (5–20 °C)", wb_max=WB_DES)
-        line(a, "inventory", col, ORANGE, "Inventory, p2 held (20–35 °C)", wb_min=WB_DES)
+            a.plot(d["T_wb (C)"], d[col], ls, color=color, marker=marker, ms=ms, lw=lw, label=lab)
+    def proposed(a, col, **kw):
+        line(a, "fan speed", col, BLUE, "Fan speed, T1 held (5–20 °C)", wb_max=WB_DES, **kw)
+        line(a, "inventory", col, ORANGE, "Inventory, p2 held (20–35 °C)", wb_min=WB_DES, **kw)
     def deco(a, title, yl):
         a.axvline(WB_DES, color=GREY, ls="--", lw=0.8)
         a.set_title(title, fontsize=10.5)
         a.set_xlabel("Wet-bulb temperature (°C)")
         a.set_ylabel(yl)
         a.grid(alpha=0.25)
+    from matplotlib.lines import Line2D
+    def twin_legend(a, left, right):
+        """One legend: scenario colours, then the line style of the left-axis (solid) and right-axis (dotted) quantity."""
+        h = [Line2D([0], [0], color=GREY, ls="--", marker="o", ms=4, label="No control (cooler at design)"),
+             Line2D([0], [0], color=BLUE, marker="o", ms=4, label="Fan speed, T1 held (5–20 °C)"),
+             Line2D([0], [0], color=ORANGE, marker="o", ms=4, label="Inventory, p2 held (20–35 °C)"),
+             Line2D([0], [0], color="black", ls="-", marker="o", ms=4, label=f"{left} (left axis)"),
+             Line2D([0], [0], color="black", ls=":", marker="s", ms=4, mfc="white", label=f"{right} (right axis)")]
+        a.legend(handles=h, fontsize=7.5, loc="upper center", bbox_to_anchor=(0.5, -0.17), ncol=2, frameon=False)
     fig, ax = plt.subplots(2, 3, figsize=(14, 8))
     for a, col, t, yl in [(ax[0, 0], "W_net after aux (MW)", "Net power after auxiliaries", "MW"), (ax[0, 1], "eta (%)", "Cycle efficiency", "%"),
-                          (ax[0, 2], "T1 (C)", "Main compressor inlet temperature T1", "°C")]:
+                          (ax[0, 2], "T1 (C)", "Main compressor inlet temperature T1", "°C"),
+                          (ax[1, 0], "p1 (MPa)", "Main compressor inlet pressure p1", "MPa")]:
         line(a, "no control", col, GREY, "No control (cooler at design)", ls="--")
         proposed(a, col)
         deco(a, t, yl)
     ax[0, 0].legend(fontsize=8)
-    a = ax[1, 0]
-    proposed(a, "p1 (MPa)")
-    line(a, "no control", "p2 (MPa)", GREY, "p2, no control", ls="--")
-    proposed_p2 = ok[ok["scenario"].isin(["fan speed", "inventory"])].sort_values("T_wb (C)")
-    a.plot(proposed_p2["T_wb (C)"], proposed_p2["p2 (MPa)"], color="black", lw=1.0, ls=":", label="p2, proposed control")
-    deco(a, "Compressor pressures p1 (colour) and p2", "MPa")
-    a.legend(fontsize=8)
     a = ax[1, 1]
     line(a, "no control", "m (kg/s)", GREY, "No control", ls="--")
     proposed(a, "m (kg/s)")
     deco(a, "CO$_2$ mass flow", "kg/s")
     a = ax[1, 2]
-    line(a, "fan speed", "W_aux (kW)", BLUE, "Auxiliary power (fan + pump), fan speed", wb_max=WB_DES)
-    line(a, "inventory", "W_aux (kW)", ORANGE, "Auxiliary power, inventory", wb_min=WB_DES)
-    deco(a, "Auxiliary power (fan factor in the dotted line)", "kW")
+    line(a, "fan speed", "W_aux (kW)", BLUE, "Auxiliary power, fan speed (left axis)", wb_max=WB_DES)
+    line(a, "inventory", "W_aux (kW)", ORANGE, "Auxiliary power, inventory (left axis)", wb_min=WB_DES)
+    deco(a, "Auxiliary power (fan + pump) and fan factor", "kW")
     a2 = a.twinx()
     d = ok[ok["scenario"] == "fan speed"].sort_values("T_wb (C)")
-    a2.plot(d["T_wb (C)"], d["fan factor"], color=BLUE, ls=":", lw=1.4)
-    a2.axhline(0.3, color=GREY, ls=":", lw=0.8)
+    a2.plot(d["T_wb (C)"], d["fan factor"], ":", color=BLUE, lw=1.6, label="Fan factor, air flow / design (right axis)")
+    a2.hlines(0.3, 5, 20, color=GREY, ls=":", lw=0.8)
     a2.set_ylim(0, 1.1)
-    a2.set_ylabel("Fan factor (minimum 0.3)")
-    a.legend(fontsize=8, loc="center left")
+    a2.set_ylabel("Fan factor (minimum 0.3, dotted grey)")
+    h1, l1 = a.get_legend_handles_labels()
+    h2, l2 = a2.get_legend_handles_labels()
+    a.legend(h1 + h2, l1 + l2, fontsize=7.5, loc="lower right")
     fig.suptitle("Wet-bulb study, gas at design: cooler never above design capacity (water-cooled PCHE, wet tower)", fontsize=11.5)
     fig.tight_layout(rect=(0, 0, 1, 0.96))
     fig.savefig(PNG1, dpi=190)

@@ -41,7 +41,7 @@ MIN_LOAD, EXIT_LOAD = 0.25, 0.30      # generator (shaft) load / design: entry t
 SWEEPS = {
     "gas_T": dict(key="T_gas", values=[350, 380, 400, 410, 420, 430, 440, 450, 475, 500, 550, 600, 650, 684.54, 750, 850], design=684.54, label="Gas inlet temperature (°C)",
                   title="gas inlet temperature"),
-    "gas_flow": dict(key="gas_flow", values=[0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.7, 0.85, 1.0, 1.15, 1.3], design=1.0, label="Gas flow / design", title="gas flow"),
+    "gas_flow": dict(key="gas_flow", values=[0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.7, 0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2.1], design=1.0, label="Gas flow / design", title="gas flow"),   # up to 2.1: the furnace profile reaches 2.8e5 / 1.34e5 = 2.09
 }
 
 
@@ -113,7 +113,10 @@ def run_chain(job):
         if ok_i:
             r.update({"idle net (MW)": si["W_net_after_aux"] / 1e6, "idle T7 (C)": si["T7"] - K, "idle T1 (C)": si["T1"] - K,
                       "idle Q gas (MW)": si["Q_gas"] / 1e6, "idle N_mc": si["N_mc"], "idle MC phi*": si["mcp"]["phi_star"],
-                      "idle gas bypass": si["bypass"], "idle fan factor": si["r_cool"], "idle m (kg/s)": si["m"]})
+                      "idle gas bypass": si["bypass"], "idle fan factor": si["r_cool"], "idle m (kg/s)": si["m"],
+                      "idle stack (C)": si["T_stack"] - K, "idle p2 (MPa)": si["p2"] / 1e6, "idle W_MC (MW)": si["W_mc"] / 1e6})
+            if isinstance(si["mcp"].get("eta"), (int, float, np.floating)):
+                r["idle MC eta"] = float(si["mcp"]["eta"])
         if normal_ok:
             r["state"] = "B" if r["limits tripped"] else "A"
         else:
@@ -121,7 +124,7 @@ def run_chain(job):
         r["net under logic (MW)"] = (r["W_net after aux (MW)"] if r["state"] in ("A", "B") else (r.get("idle net (MW)", np.nan) if r["state"] == "I" else np.nan))
         rows.append(r)
         print(f"  {name} {v:>7} [{sname:20s}] state {r['state']} | normal: " + (f"net {r['W_net after aux (MW)']:5.2f} MW" if ok_n else "not converged")
-              + f" | gen load {r['gen load (% of design)']:5.1f} %" + " | idle: " + (f"{r['idle net (MW)']:5.2f} MW, T7 {r['idle T7 (C)']:5.1f} C {r['idle flags']}" if ok_i else ("not needed" if si is None and normal_ok else "not converged"))
+              + f" | gen load {r['gen load (% of design)']:5.1f} %" + " | idle: " + (f"{r['idle net (MW)']:5.2f} MW, T7 {r['idle T7 (C)']:5.1f} C {r['idle flags']}" if ok_i else ("not needed" if si is None and normal_ok else ("skipped (above design)" if si is None and above_design else "not converged")))
               + f" | {time.time() - t0:3.0f} s", flush=True)
     return rows
 
@@ -176,16 +179,25 @@ def figure(name, df):
     xs_all = df["x"].unique()
     fig, ax = plt.subplots(2, 4, figsize=(21, 9.2))
     panels = [("net under logic (MW)", "Net power under the idle logic (MW; idle = its draw)"), ("W_net after aux (MW)", "Normal operation: net power after auxiliaries (MW)"),
-              ("eta (%)", "Cycle efficiency, normal operation (%)"), ("T7 (C)", "Turbine inlet T7, normal operation (°C)"),
-              ("m (kg/s)", "CO$_2$ flow, normal operation (kg/s)"), ("p2 (MPa)", "Main compressor outlet p2, normal operation (MPa)"),
-              ("stack (C)", "Stack temperature, normal operation (°C)"), ("idle net (MW)", "Idle draw (MW, net after auxiliaries)")]
+              ("eta (%)", "Cycle efficiency, normal operation (%)"), ("T7 (C)", "Turbine inlet T7 (°C): normal operation, idle (green)"),
+              ("m (kg/s)", "CO$_2$ flow (kg/s): normal operation, idle (green)"), ("p2 (MPa)", "Main compressor outlet p2 (MPa): normal operation, idle (green)"),
+              ("stack (C)", "Stack temperature (°C): normal operation, idle (green)"), ("idle net (MW)", "Idle draw (MW, net after auxiliaries)")]
+    IDLE_OF = {"T7 (C)": "idle T7 (C)", "m (kg/s)": "idle m (kg/s)", "p2 (MPa)": "idle p2 (MPa)", "stack (C)": "idle stack (C)"}
+    if "idle p2 (MPa)" not in df.columns:                              # older table: the valve holds p2 at the idle setpoint
+        df = df.assign(**{"idle p2 (MPa)": np.where(df["state"] == "I", IDLE_P2 / 1e6, np.nan)})
+    idle_rows = df[(df["strategy"] == "fixed") & (df["state"] == "I")].sort_values("x")
     for a, (col, lab) in zip(ax.ravel(), panels):
         for sname, (c, mk, ls) in STYLE.items():
             d = df[df["strategy"] == sname]
             if col not in d.columns or d[col].notna().sum() == 0:
                 continue
-            ok = d if col in ("net under logic (MW)", "idle net (MW)") else d[d["converged"].astype(bool)]
+            if col in ("net under logic (MW)", "idle net (MW)"):
+                ok = d
+            else:                                                      # normal operation: only where it is operated (not in the idle region)
+                ok = d[d["converged"].astype(bool) & (d["state"] != "I")]
             a.plot(ok["x"], ok[col], color=c, marker=mk, ls=ls, ms=5, lw=1.8, label=sname)
+        if col in IDLE_OF and IDLE_OF[col] in idle_rows.columns and idle_rows[IDLE_OF[col]].notna().any():
+            a.plot(idle_rows["x"], idle_rows[IDLE_OF[col]], color=GREEN, marker="d", ls="-", ms=5, lw=1.8, label="idle state")
         shade_idle(a, df, xs_all)
         a.axvline(sw["design"], color=GREY, lw=0.8, ls="--")
         if col in ("net under logic (MW)", "W_net after aux (MW)", "idle net (MW)"):
@@ -193,7 +205,8 @@ def figure(name, df):
         a.set_xlabel(sw["label"]); a.set_title(lab, fontsize=10); a.grid(alpha=0.3)
         for sp in ("top", "right"):
             a.spines[sp].set_visible(False)
-    ax[0, 0].plot([], [], color=GREEN, alpha=0.4, lw=8, label="idle state")
+    ax[0, 0].plot([], [], color=GREEN, alpha=0.4, lw=8, label="idle region (shaded)")
+    ax[0, 0].plot([], [], color=GREEN, marker="d", ls="-", ms=5, lw=1.8, label="idle state values (T7, CO$_2$ flow, p2, stack)")
     ax[0, 0].legend(frameon=False, fontsize=9)
     ax[0, 3].axhline(550.0, color=ORANGE, lw=0.8, ls=":")
     fig.suptitle(f"Off-design cycle, sweep of {sw['title']} with the idle state (green = idle; idle: {IDLE_M:g} of design CO$_2$ flow, p2 {IDLE_P2 / 1e6:g} MPa, "
@@ -208,14 +221,18 @@ def machines_figure(name, df):
     """Compressor and turbine charts (15 panels). Flow coefficients are shown relative to their design-point values (rows at the design value of the sweep
     variable, strategy 'fixed'); lines: surge 0.76, surge plus the required 10 % flow margin 0.83, choke 1.38 (compressor.py notes: surge at phi* of about 0.76
     of design at design speed, choke at about 1.38 of design). p1 is 7.7 MPa in these sweeps (pressure ratio = p2 / 7.7). Turbine flow parameter =
-    m sqrt(T7) / p7 (nozzle capacity), shown relative to design. The normal solution is drawn in the idle region too (green) for reference; it is not operated there."""
+    m sqrt(T7) / p7 (nozzle capacity), shown relative to design. Inside the idle region (green shading) only the idle-state data are drawn; the normal solution is not shown there."""
     sw = SWEEPS[name]
     P1 = 7.7
     xs_all = df["x"].unique()
     df = df.copy()
     df["MC pressure ratio"] = df["p2 (MPa)"] / P1
     df["TUR flow parameter"] = df["m (kg/s)"] * np.sqrt(df["T7 (C)"] + K) / df["p7 (MPa)"]
+    df["idle PR"] = np.where(df["state"] == "I", IDLE_P2 / 1e6 / P1, np.nan)
     dsg = df[(df["strategy"] == "fixed") & (abs(df["x"] - sw["design"]) < 1e-6)]
+    df_all = df
+    idle_rows = df_all[(df_all["strategy"] == "fixed") & (df_all["state"] == "I")].sort_values("x")
+    df = df_all[df_all["state"] != "I"]                                  # normal operation only where it is operated (idle region: idle data only)
     def des(col):
         return float(dsg[col].iloc[0]) if col in df.columns and len(dsg) and np.isfinite(dsg[col].iloc[0]) else None
     fig, ax = plt.subplots(3, 5, figsize=(26, 13))
@@ -229,7 +246,7 @@ def machines_figure(name, df):
               ("TUR_Mach0", "Nozzle Mach number (upper bound)", False, ()), ("TUR_loading", "Turbine blade loading ψ = w/U$^2$", False, ()),
               ("TUR_beta", "Turbine expansion ratio p$_7$/p$_8$", False, ())]
     def finish(a, lab, xlab=None):
-        shade_idle(a, df, xs_all) if xlab is None else None
+        shade_idle(a, df_all, xs_all) if xlab is None else None
         if xlab is None:
             a.axvline(sw["design"], color=GREY, lw=0.8, ls="--")
         a.set_xlabel(xlab or sw["label"]); a.set_title(lab, fontsize=10); a.grid(alpha=0.3)
@@ -244,6 +261,13 @@ def machines_figure(name, df):
                 continue
             y = d[col] / des(col) if is_phi and des(col) else d[col]
             a.plot(d["x"], y, color=c, marker=mk, ls=ls, ms=5, lw=1.8, label=sname)
+        idle_col = {"MC phi*": "idle MC phi*", "MC_eta": "idle MC eta", "MC pressure ratio": "idle PR"}.get(col)
+        if idle_col and idle_col in idle_rows.columns and idle_rows[idle_col].notna().any():
+            yi = idle_rows[idle_col] / des(col) if is_phi and des(col) else idle_rows[idle_col]
+            a.plot(idle_rows["x"], yi, color=GREEN, marker="d", ls="-", ms=5, lw=1.8, label="idle state")
+        elif len(idle_rows) and (col.startswith("TUR") or col.startswith("RC")):
+            a.text(idle_rows["x"].mean(), 0.5, "idle:\n" + ("turbine isolated" if col.startswith("TUR") else "recompressor stopped"), transform=a.get_xaxis_transform(),
+                   ha="center", va="center", fontsize=8, color=GREEN)
         for lv, tx, cc in refs:
             a.axhline(lv, color=cc, lw=0.9, ls=":")
             a.text(a.get_xlim()[0], lv, f" {tx}", fontsize=8, va="bottom", color=cc)
@@ -254,6 +278,8 @@ def machines_figure(name, df):
         d = df[(df["strategy"] == sname) & df["converged"].astype(bool)].sort_values("x")
         if "MC phi*" in d.columns and des("MC phi*") and d["MC phi*"].notna().any():
             a.plot(d["MC phi*"] / des("MC phi*"), d["MC pressure ratio"], color=c, marker=mk, ls=ls, ms=5, lw=1.5, label=sname)
+    if len(idle_rows) and "idle MC phi*" in idle_rows.columns and des("MC phi*"):
+        a.plot(idle_rows["idle MC phi*"] / des("MC phi*"), idle_rows["idle PR"], color=GREEN, marker="d", ls="-", ms=5, lw=1.5, label="idle state")
     for lv, tx, cc in lines_phi:
         a.axvline(lv, color=cc, lw=0.9, ls=":")
         a.text(lv, a.get_ylim()[1], f" {tx}", fontsize=8, va="top", rotation=90, color=cc)
@@ -272,12 +298,14 @@ def machines_figure(name, df):
     for col, lab_, cc in (("W_turbine (MW)", "Turbine", BLUE), ("W_MC (MW)", "Main compressor", ORANGE), ("W_RC (MW)", "Recompressor", GREEN)):
         if col in d.columns:
             a.plot(d["x"], d[col], color=cc, marker="o", ms=4, lw=1.8, label=lab_)
+    if "idle W_MC (MW)" in idle_rows.columns and idle_rows["idle W_MC (MW)"].notna().any():
+        a.plot(idle_rows["x"], idle_rows["idle W_MC (MW)"], color=GREEN, marker="d", ls="-", ms=4, lw=1.8, label="Main compressor, idle state")
     a.set_ylabel("MW")
     a.legend(frameon=False, fontsize=8)
-    finish(a, "Shaft powers, normal operation ('fixed')")
+    finish(a, "Shaft powers: normal operation ('fixed'), idle (green)")
     for a in A[13:]:
         a.axis("off")
-    A[0].plot([], [], color=GREEN, alpha=0.4, lw=8, label="idle region (normal solution shown for reference)")
+    A[0].plot([], [], color=GREEN, alpha=0.4, lw=8, label="idle state (idle data only)")
     A[0].legend(frameon=False, fontsize=8)
     fig.suptitle(f"Compressors and turbine, sweep of {sw['title']} (wet bulb 20 °C; dashed vertical line = design)", fontsize=11)
     fig.tight_layout(rect=(0, 0, 1, 0.97))

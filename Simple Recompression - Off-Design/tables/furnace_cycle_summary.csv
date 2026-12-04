@@ -1,5 +1,2 @@
 ﻿strategy,energy (MWh),mean power (MW),min power (MW)
-idle logic,3.4236,5.1353,-0.4136
-"always normal (no idle logic, signed)",3.3,4.95,-3.5561
-always idle,-0.2754,-0.4131,-0.4138
-"run when net > 0, else shut down (upper bound)",3.4781,5.2171,0.0
+controlled (T7 held + idle logic),3.4236,5.1353,-0.4136
